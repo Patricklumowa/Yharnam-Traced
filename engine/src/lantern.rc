@@ -1,0 +1,22 @@
+// The engine's executables (bb-probe, bb-start) as Windows shows them: firewall prompts, Task
+// Manager, file properties. Modified fork ("Yharnam Traced") of Lantern Engine by Awakenchan & Joao's PT.
+1 ICON "lantern.ico"
+
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "Yharnam Traced (fork of Lantern Engine by Awakenchan & Joao's PT)"
+      VALUE "ProductName", "Yharnam Traced"
+      VALUE "CompanyName", "Yharnam Traced"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

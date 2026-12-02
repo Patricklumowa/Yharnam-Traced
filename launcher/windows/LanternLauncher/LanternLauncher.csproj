@@ -1,0 +1,47 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Lantern Engine launcher on Avalonia: Windows and Linux from one launcher. The logic (Core)
+       is the WPF launcher's own files, compiled here too; AVALONIA marks what differs. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Yharnam Traced</AssemblyName>
+    <RootNamespace>BloodborneLauncher</RootNamespace>
+    <Version>1.0.0</Version>
+    <DefineConstants>$(DefineConstants);AVALONIA</DefineConstants>
+    <ApplicationIcon>..\BloodborneLauncher\app.ico</ApplicationIcon>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <!-- Core/PadMap.cs has a Main of its own (not an entry point). -->
+    <StartupObject>BloodborneLauncher.Program</StartupObject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.2.3" />
+    <PackageReference Include="Avalonia.Desktop" Version="11.2.3" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.2.3" />
+    <!-- SoundPlayer (Core/Chime.cs): plays on Windows; elsewhere it throws and the chime is silent. -->
+    <PackageReference Include="System.Windows.Extensions" Version="8.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\BloodborneLauncher\Core\**\*.cs" Link="Core\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="..\Shared\SourceStamp.cs" Link="Core\SourceStamp.cs" />
+    <Compile Include="..\BloodborneLauncher\GlobalUsings.cs" Link="GlobalUsings.cs" />
+    <!-- The window icons (Core/AppIcon.cs reads them by file name). -->
+    <EmbeddedResource Include="..\BloodborneLauncher\app.ico" LogicalName="app.ico" />
+    <EmbeddedResource Include="..\BloodborneLauncher\yharnam-crimson.ico" LogicalName="yharnam-crimson.ico" />
+    <EmbeddedResource Include="..\BloodborneLauncher\yharnam-moonlight.ico" LogicalName="yharnam-moonlight.ico" />
+    <EmbeddedResource Include="..\BloodborneLauncher\yharnam-ember.ico" LogicalName="yharnam-ember.ico" />
+    <EmbeddedResource Include="..\BloodborneLauncher\yharnam-nightmare.ico" LogicalName="yharnam-nightmare.ico" />
+    <EmbeddedResource Include="..\BloodborneLauncher\Localization\*.json" LogicalName="BloodborneLauncher.Localization.%(Filename)%(Extension)" />
+    <!-- The Discord status preview and hero emblem. -->
+    <AvaloniaResource Include="..\BloodborneLauncher\Assets\discord-logo.png" Link="Assets\discord-logo.png" />
+    <AvaloniaResource Include="..\BloodborneLauncher\Assets\yharnam-emblem.png" Link="Assets\yharnam-emblem.png" />
+    <!-- Fluent System Icons (Microsoft, MIT licence), the icon fonts WPF-UI carries: the same icons
+         as the WPF launcher, on every platform. -->
+    <AvaloniaResource Include="Assets\Fonts\*.ttf" />
+  </ItemGroup>
+
+</Project>

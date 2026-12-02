@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// bbport: DLSS Frame Generation direct HUD-less copy/scale (vk_streamline.cpp): copies the
+// HUD-less frame straight into the DLSS-G slot's swapchain-format image (handling RGBA<->BGRA
+// swizzle via formatless storage write, optional linear-space bilinear scaling to match
+// post_process.frag when output_res != swapchain aspect size, and setting alpha = 1.0) in a
+// single compute pass.
+#version 450
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D src_tex;
+layout(binding = 1) uniform writeonly image2D dst_img;
+
+layout(push_constant) uniform Params {
+    uint apply_gamma; // 0: exact 1:1 UNORM copy, 1: linear-filtered SRGB sample + sRGB encode
+    float gamma_val;
+    int fit_x;
+    int fit_y;
+    int fit_w;
+    int fit_h;
+};
+
+const float cutoff = 0.0031308, a = 1.055, b = 0.055, d = 12.92;
+vec3 ApplyGamma(vec3 rgb) {
+    rgb = max(rgb, vec3(0.0));
+    return mix(
+        a * pow(rgb, vec3(1.0 / (2.4 + 1.0 - gamma_val))) - b,
+        d * rgb / gamma_val,
+        lessThan(rgb, vec3(cutoff))
+    );
+}
+
+void main() {
+    const ivec2 size = imageSize(dst_img);
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, size))) {
+        return;
+    }
+    const ivec2 local = pixel - ivec2(fit_x, fit_y);
+    if (local.x < 0 || local.y < 0 || local.x >= fit_w || local.y >= fit_h) {
+        imageStore(dst_img, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    vec3 rgb;
+    if (apply_gamma != 0u) {
+        const vec2 uv = (vec2(local) + 0.5) / vec2(fit_w, fit_h);
+        rgb = ApplyGamma(texture(src_tex, uv).rgb);
+    } else {
+        rgb = texelFetch(src_tex, local, 0).rgb;
+    }
+    imageStore(dst_img, pixel, vec4(rgb, 1.0));
+}

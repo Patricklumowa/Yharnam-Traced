@@ -1,0 +1,879 @@
+#version 460
+#ifdef RT_FOG_INJECT
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#endif
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Depth-culled 3D Froxel Volumetric Lighting, Scattering & Fog Pipeline:
+//   Pass 0 (RT_FOG_DEPTH)     : 128x72 tile max-depth & sky flag for froxel culling.
+//   Pass 1 (RT_FOG_INJECT)    : 128x72x48 exponential-Z froxel scattering + hardware-opaque RT
+//                               moonlight/portal godrays + deterministic dominant local lamp/
+//                               bonfire/window volumetric beams + sky AO + 3D temporal reuse.
+//   Pass 2 (RT_FOG_INTEGRATE) : 128x72 front-to-back analytical Beer-Lambert integration.
+//   Pass 3 (RT_FOG_APPLY)     : full-res single hardware 3D trilinear lookup + far analytical tail.
+
+const uint FroxelW = 128u;
+const uint FroxelH = 72u;
+const uint FroxelD = 48u;
+const float FroxelNear = 0.5;
+const float FroxelFar = 96.0;
+const float FroxelLogRatio = 5.25749537; // log(96.0 / 0.5)
+const float Pi = 3.14159265;
+const vec3 Lw = vec3(0.29891, 0.58661, 0.11448);
+
+const uint FlagSets = 1u;
+const uint FlagHistory = 2u;
+const uint FlagTable = 4u;
+
+const uint LightLamps = 1u;
+const uint LightSky = 2u;
+const uint LightDome = 4u;
+const uint LightSunCal = 8u;
+const uint LightPortals = 16u;
+const uint MaskPortal = 0x08u; // rt_geometry.h MaskPortal
+const float PortalWall = 1.5;  // rt_direct.comp PortalWall
+
+layout(binding = 4, std140) uniform Params {
+    vec4 proj;
+    vec4 view_rows[3];
+    vec4 size_jitter;
+    uvec4 tlas_count_flags;
+    uvec4 cfg; // x frame, y froxel_d, z debug, w world_set_id + 1 (written by rt_world_set.comp)
+    vec4 fog;  // x shaft, y height, z strength, w max_distance
+    vec4 prev_proj;
+    vec4 reproject[3];
+    vec4 prev_jitter; // xy prev_jitter, z smoke_opacity, w fog_table_vec4s
+    vec4 moon;        // x moon_scale, y sky_scale, z lamp_scale, w g
+    uvec4 light_cfg;  // x lamp_count, y sky_slot, z light_flags, w sky_clamp_bits
+    vec4 pick;        // xy pick pixel, z pick_on, w sun_share
+};
+
+vec2 Size() { return size_jitter.xy; }
+vec2 Jitter() { return size_jitter.zw; }
+uint Frame() { return cfg.x; }
+uint Debug() { return cfg.z; }
+uint WorldSetId() { return cfg.w > 0u ? (cfg.w - 1u) : 0u; }
+uint Flags() { return tlas_count_flags.w; }
+float ShaftDensity() { return fog.x; }
+float Strength() { return fog.z; }
+uint TableVec4s() { return uint(prev_jitter.w + 0.5); }
+uint LampCount() { return light_cfg.x; }
+uint SkySlotId() { return light_cfg.y; }
+uint LightFlags() { return light_cfg.z; }
+float SkyClamp() { return max(uintBitsToFloat(light_cfg.w), 0.0); }
+float SkyScale() { return moon.y; }
+float LampScale() { return moon.z; }
+
+float SliceToZ(float k) {
+    return FroxelNear * exp(FroxelLogRatio * (k / float(FroxelD - 1u)));
+}
+
+float ZToSlice(float z) {
+    return log(clamp(z, FroxelNear, FroxelFar) / FroxelNear) / FroxelLogRatio * float(FroxelD - 1u);
+}
+
+float ZToSliceW(float z) {
+    return (ZToSlice(z) + 0.5) / float(FroxelD);
+}
+
+// Slab k (k >= 1) in froxel_out/froxel_prev is centered at SliceToZ(k - 0.5), stored at texel (k + 0.5)/D.
+float ZToSlabW(float z) {
+    return clamp((ZToSlice(z) + 1.0) / float(FroxelD), 1.5 / float(FroxelD),
+                 (float(FroxelD) - 0.5) / float(FroxelD));
+}
+
+float ViewZ(float depth) {
+    return proj.w / min(depth - proj.z, -1e-8);
+}
+
+vec3 PixelToView(vec2 pixel, float depth) {
+    const vec2 uv = (pixel + 0.5 - Jitter()) / Size();
+    const vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    const float z = ViewZ(depth);
+    return vec3(ndc.x * z / proj.x, ndc.y * z / proj.y, z);
+}
+
+vec3 UvDepthToView(vec2 uv, float z) {
+    const vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return vec3(ndc.x * z / proj.x, ndc.y * z / proj.y, z);
+}
+
+vec2 ViewToUv(vec3 p, vec4 projection) {
+    const vec2 ndc = vec2(p.x * projection.x, p.y * projection.y) / max(p.z, 1e-4);
+    return vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+}
+
+vec3 WorldDir(vec3 v) {
+    return view_rows[0].xyz * v.x + view_rows[1].xyz * v.y + view_rows[2].xyz * v.z;
+}
+
+vec3 ViewDir(vec3 w) {
+    return vec3(dot(view_rows[0].xyz, w), dot(view_rows[1].xyz, w), dot(view_rows[2].xyz, w));
+}
+
+bool FiniteVec(vec3 v) {
+    return !any(isnan(v)) && !any(isinf(v));
+}
+
+const float DomeRadius = 1480.0;
+const float DomeHeight = 539.0;
+const float DomeFraction = 0.3;
+
+bool IsDome(vec3 view_pos) {
+    const vec3 w = normalize(WorldDir(view_pos));
+    const float c = length(w.xz), s = max(w.y, 0.0);
+    const float dome =
+        inversesqrt(c * c / (DomeRadius * DomeRadius) + s * s / (DomeHeight * DomeHeight));
+    return length(view_pos) >= DomeFraction * dome;
+}
+
+#if defined(RT_FOG_INJECT) || defined(RT_FOG_APPLY)
+
+layout(binding = 5, std430) readonly buffer DirSets {
+    vec4 sets[];
+};
+
+layout(binding = 10, std430) readonly buffer FogSets {
+    vec4 fog_sets[];
+};
+
+bool FogSetAt(uint id, out vec4 dist, out vec4 col, out vec4 height, out vec4 hcol) {
+    dist = vec4(0.0);
+    col = vec4(0.0);
+    height = vec4(0.0);
+    hcol = vec4(0.0);
+    if ((Flags() & FlagTable) == 0u) {
+        return false;
+    }
+    const uint base = id * 6u;
+    if (base + 5u >= TableVec4s()) {
+        return false;
+    }
+    col = fog_sets[base + 1u];
+    dist = fog_sets[base + 2u];
+    height = fog_sets[base + 3u];
+    hcol = fog_sets[base + 4u];
+    return FiniteVec(col.rgb) && FiniteVec(dist.xyz);
+}
+
+bool FogSetResolve(uint preferred_id, out vec4 dist, out vec4 col, out vec4 height, out vec4 hcol) {
+    if (FogSetAt(preferred_id, dist, col, height, hcol) && dist.x > 0.0) {
+        return true;
+    }
+    if (preferred_id != 0u && FogSetAt(0u, dist, col, height, hcol) && dist.x > 0.0) {
+        return true;
+    }
+    return false;
+}
+
+float Transmittance(float s, vec4 dist) {
+    return exp2(-max(s - dist.y, 0.0) * max(dist.z, 0.0));
+}
+
+bool MoonSet(uint id) {
+    return (Flags() & FlagSets) != 0u && id < tlas_count_flags.z;
+}
+
+vec3 MoonDir(uint id) {
+    if (!MoonSet(id)) {
+        return vec3(0.0);
+    }
+    const vec3 d = sets[id * 18u].xyz;
+    const vec3 L = ViewDir(d);
+    return dot(L, L) > 1e-6 ? normalize(L) : vec3(0.0);
+}
+
+vec3 MoonColor(uint id) {
+    if (!MoonSet(id)) {
+        return vec3(0.0);
+    }
+    const vec3 c = max(sets[id * 18u + 4u].xyz, vec3(0.0)) * moon.x;
+    return FiniteVec(c) ? c : vec3(0.0);
+}
+
+#endif
+
+// =================================================================================================
+// PASS 0: RT_FOG_DEPTH — 128x72 tile max-depth & sky flag
+// =================================================================================================
+#if defined(RT_FOG_DEPTH)
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform texture2D depth_tex;
+layout(binding = 1, rg32f) uniform writeonly image2D fog_depth_out;
+
+void main() {
+    const ivec2 fc = ivec2(gl_GlobalInvocationID.xy);
+    if (fc.x >= int(FroxelW) || fc.y >= int(FroxelH)) {
+        return;
+    }
+    const vec2 sz = Size();
+    const ivec2 max_px = ivec2(sz) - 1;
+    const vec2 tile_sz = sz / vec2(FroxelW, FroxelH);
+    const vec2 p0 = vec2(fc) * tile_sz;
+    float max_z = FroxelNear;
+    float has_sky = 0.0;
+    for (int j = 0; j < 4; ++j) {
+        for (int i = 0; i < 4; ++i) {
+            const vec2 spf = p0 + (vec2(i, j) + 0.5) * (tile_sz * 0.25);
+            const ivec2 sp = clamp(ivec2(spf), ivec2(0), max_px);
+            const float d = texelFetch(depth_tex, sp, 0).r;
+            if (d >= 1.0 || isnan(d)) {
+                has_sky = 1.0;
+                max_z = FroxelFar;
+                continue;
+            }
+            const vec3 vp = PixelToView(vec2(sp), d);
+            if (!FiniteVec(vp) || !(length(vp) < 6.0e4) ||
+                ((LightFlags() & LightDome) != 0u && IsDome(vp))) {
+                has_sky = 1.0;
+                max_z = FroxelFar;
+            } else {
+                max_z = max(max_z, clamp(vp.z, FroxelNear, FroxelFar));
+            }
+        }
+    }
+    imageStore(fog_depth_out, fc, vec4(max_z, has_sky, 0.0, 0.0));
+}
+
+// =================================================================================================
+// PASS 1: RT_FOG_INJECT — Depth-culled 3D Froxel Scattering + Hardware-Opaque RT + Temporal Reuse
+// =================================================================================================
+#elif defined(RT_FOG_INJECT)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer TlasSpace {
+    vec4 tlas_rows[3];
+};
+
+TlasSpace TlasSpaceOf(uvec2 tlas) {
+    return TlasSpace(uvec2(tlas.x - 256u, tlas.y - (tlas.x < 256u ? 1u : 0u)));
+}
+
+vec3 TlasPoint(uvec2 tlas, vec3 p) {
+    TlasSpace s = TlasSpaceOf(tlas);
+    return vec3(dot(s.tlas_rows[0], vec4(p, 1.0)), dot(s.tlas_rows[1], vec4(p, 1.0)),
+                dot(s.tlas_rows[2], vec4(p, 1.0)));
+}
+
+vec3 TlasDir(uvec2 tlas, vec3 d) {
+    TlasSpace s = TlasSpaceOf(tlas);
+    return vec3(dot(s.tlas_rows[0].xyz, d), dot(s.tlas_rows[1].xyz, d), dot(s.tlas_rows[2].xyz, d));
+}
+
+layout(binding = 0) uniform texture2D fog_depth_cur;
+layout(binding = 1) uniform texture2D fog_depth_prev;
+layout(binding = 2, rgba16f) uniform writeonly image3D froxel_out;
+layout(binding = 3) uniform sampler3D froxel_prev;
+
+struct DirectLight {
+    vec4 pos_inv_r2;
+    vec4 color_sp;
+    vec4 spec_kind;
+    vec4 wrap_r_flag;
+    mat4 cone;
+};
+const uint MaxFogLights = 1024u;
+layout(binding = 11, std430) readonly buffer Lights {
+    DirectLight lights[MaxFogLights];
+    uint light_grid[];
+};
+
+layout(binding = 12, std430) readonly buffer Material {
+    vec4 material[];
+};
+
+layout(binding = 13, std430) buffer FogPick {
+    uint fog_pick[];
+};
+
+uint Hash(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float StratOffset3D(uvec3 p, uint salt) {
+    const float base =
+        float(Hash(p.x * 1973u + p.y * 9277u + p.z * 26699u + salt * 2246822519u) & 0xFFFFFFu) /
+        16777216.0;
+    return fract(base + float(Frame() & 4095u) * 0.6180339887);
+}
+
+// Pure hardware-opaque ray query: stays in fixed-function RT core traversal (no alpha-test loop).
+float TraceOpaque(vec3 origin, vec3 dir, float far_t) {
+    if (far_t <= 0.05) {
+        return 1.0;
+    }
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_count_flags.xy),
+                          gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x01u,
+                          TlasPoint(tlas_count_flags.xy, origin), 0.05,
+                          TlasDir(tlas_count_flags.xy, dir), far_t);
+    while (rayQueryProceedEXT(q)) {
+    }
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT
+               ? 0.0
+               : 1.0;
+}
+
+// Painted window portal shaft test (only invoked indoors where moon_vis == 0 and portals exist).
+float PortalVisibility(vec3 origin, vec3 dir) {
+    rayQueryEXT p;
+    rayQueryInitializeEXT(p, accelerationStructureEXT(tlas_count_flags.xy), gl_RayFlagsOpaqueEXT,
+                          MaskPortal, TlasPoint(tlas_count_flags.xy, origin), 0.05,
+                          TlasDir(tlas_count_flags.xy, dir), 1.0e4);
+    while (rayQueryProceedEXT(p)) {
+    }
+    if (rayQueryGetIntersectionTypeEXT(p, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return 0.0;
+    }
+    const float t_pane = rayQueryGetIntersectionTEXT(p, true);
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_count_flags.xy),
+                          gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x05u,
+                          TlasPoint(tlas_count_flags.xy, origin), 0.05,
+                          TlasDir(tlas_count_flags.xy, dir), t_pane);
+    while (rayQueryProceedEXT(q)) {
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return 0.0;
+    }
+    rayQueryEXT far_q;
+    rayQueryInitializeEXT(far_q, accelerationStructureEXT(tlas_count_flags.xy),
+                          gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x05u,
+                          TlasPoint(tlas_count_flags.xy, origin), t_pane + PortalWall,
+                          TlasDir(tlas_count_flags.xy, dir), 1.0e4);
+    while (rayQueryProceedEXT(far_q)) {
+    }
+    return rayQueryGetIntersectionTypeEXT(far_q, true) ==
+                   gl_RayQueryCommittedIntersectionTriangleEXT
+               ? 0.0
+               : 1.0;
+}
+
+// Normalized Henyey-Greenstein phase (4*pi * HG, so isotropic == 1.0).
+float HG4Pi(float cos_t, float g) {
+    const float d = max(1.0 + g * g - 2.0 * g * cos_t, 1e-4);
+    return (1.0 - g * g) / (d * sqrt(d));
+}
+
+vec3 MeanSkyColor() {
+    const uint mean = SkySlotId();
+    if ((LightFlags() & LightSky) != 0u && mean < material.length()) {
+        const vec4 m = material[mean];
+        if (m.w > 0.0 && FiniteVec(m.rgb)) {
+            return clamp(m.rgb, vec3(0.0), vec3(SkyClamp()));
+        }
+    }
+    return vec3(0.0);
+}
+
+// Deterministic top-2 local light volumetric scattering: zero random light-switching blotches!
+// Traces 1 hardware-opaque RT shadow ray for the strongest light (and a 2nd only when a close
+// secondary light is genuinely comparable in strength), respecting lantern cage shadow gaps.
+vec3 LocalLightScatter(vec3 x, vec3 dir, float dist_cam, out bool hit_mobile) {
+    hit_mobile = false;
+    const uint count = min(LampCount(), MaxFogLights);
+    if (count == 0u) {
+        return vec3(0.0);
+    }
+    uint first = 0u, last = count;
+    const bool grid = light_grid[7] != 0u;
+    uint entries = 0u;
+    if (grid) {
+        const vec3 grid_origin =
+            uintBitsToFloat(uvec3(light_grid[0], light_grid[1], light_grid[2]));
+        const float inv_cell = uintBitsToFloat(light_grid[3]);
+        const uvec3 dims = uvec3(light_grid[4], light_grid[5], light_grid[6]);
+        const vec3 gc = (x - grid_origin) * inv_cell;
+        if (any(lessThan(gc, vec3(0.0))) || any(greaterThanEqual(gc, vec3(dims)))) {
+            return vec3(0.0);
+        }
+        const uvec3 c = uvec3(floor(gc));
+        const uint cells = dims.x * dims.y * dims.z;
+        const uint cell = min((c.z * dims.y + c.y) * dims.x + c.x, cells - 1u);
+        first = light_grid[8u + cell];
+        last = light_grid[9u + cell];
+        entries = 9u + cells;
+    }
+    if (first >= last) {
+        return vec3(0.0);
+    }
+
+    float w1 = 0.0, d1 = 0.0;
+    uint f1 = 0u;
+    vec3 e1 = vec3(0.0), l1 = vec3(0.0);
+
+    float w2 = 0.0, d2_len = 0.0;
+    uint f2 = 0u;
+    vec3 e2 = vec3(0.0), l2 = vec3(0.0);
+
+    for (uint k = first; k < last; ++k) {
+        const uint i = grid ? light_grid[entries + k] : k;
+        if (i >= count) {
+            continue;
+        }
+        const DirectLight l = lights[i];
+        const uint lflags = uint(l.wrap_r_flag.w + 0.5);
+        // Skip camera-fixed player fill light (bit 2): never fog the camera lens.
+        if ((lflags & 2u) != 0u) {
+            continue;
+        }
+        const vec3 d = l.pos_inv_r2.xyz - x;
+        const float d2 = dot(d, d);
+        const float inv_r2 = l.pos_inv_r2.w;
+        if (d2 <= 1e-6 || d2 * inv_r2 >= 1.0) {
+            continue;
+        }
+        float cone = 1.0;
+        const float d2_soft = d2 + 0.22;
+        float atten = max(0.0, 1.0 / d2_soft - inv_r2);
+        if (l.spec_kind.w > 0.5) {
+            const vec4 hp = vec4(x, 1.0);
+            const vec4 cq = vec4(dot(l.cone[0], hp), dot(l.cone[1], hp), dot(l.cone[2], hp),
+                                 dot(l.cone[3], hp));
+            if (cq.z <= 0.0 || cq.w == 0.0) {
+                continue;
+            }
+            const vec2 xy = cq.xy / cq.w;
+            const float disc = clamp(1.0 - dot(xy, xy), 0.0, 1.0);
+            if (l.spec_kind.w < 1.5) {
+                cone = disc;
+            } else {
+                const float axial = clamp(1.0 - cq.w / max(l.wrap_r_flag.z, 1e-3), 0.0, 1.0);
+                cone = disc * disc * axial * axial;
+                atten = 1.0;
+            }
+            if (cone <= 1e-4) {
+                continue;
+            }
+        }
+        if ((lflags & 1u) != 0u) {
+            const float legacy_f = 1.0 - sqrt(clamp(d2 * inv_r2, 0.0, 1.0));
+            atten = legacy_f * legacy_f;
+        }
+        if ((lflags & 4u) != 0u) {
+            const float s2 = max(l.wrap_r_flag.z, 0.05);
+            atten = max(0.0, s2 / (d2 + s2) - s2 / (1.0 / inv_r2 + s2));
+        }
+        const float dist_l = sqrt(d2);
+        const float cos_l = dot(dir, d / dist_l);
+        const float phase_l = 0.50 * min(HG4Pi(cos_l, 0.42), 2.8) + 0.50;
+        const vec3 e = max(l.color_sp.rgb, vec3(0.0)) * (atten * cone * phase_l);
+        const float w = dot(e, Lw);
+        if (!(w > 2e-3) || !FiniteVec(e)) {
+            continue;
+        }
+        if (w > w1) {
+            w2 = w1; d2_len = d1; f2 = f1; e2 = e1; l2 = l1;
+            w1 = w;  d1 = dist_l; f1 = lflags; e1 = e; l1 = d;
+        } else if (w > w2) {
+            w2 = w;  d2_len = dist_l; f2 = lflags; e2 = e; l2 = d;
+        }
+    }
+
+    vec3 out_e = vec3(0.0);
+    if (w1 > 2e-3 && d1 > 1e-3) {
+        hit_mobile = (f1 & 8u) != 0u;
+        const uint gap_cm = (f1 >> 6u) & 255u;
+        const float end_gap = max(0.18, float(gap_cm) * 0.01) + ((f1 & 16u) != 0u ? 0.16 : 0.0);
+        const float vis1 =
+            (d1 <= end_gap + 0.08) ? 1.0 : TraceOpaque(x, l1 / d1, d1 - end_gap);
+        out_e += e1 * vis1;
+    }
+    // Trace secondary light only in near-field (< 20m) when genuinely comparable (>= 35% of primary).
+    if (w2 > 0.35 * w1 && w2 > 4e-3 && d2_len > 1e-3 && dist_cam < 20.0) {
+        hit_mobile = hit_mobile || ((f2 & 8u) != 0u);
+        const uint gap_cm = (f2 >> 6u) & 255u;
+        const float end_gap = max(0.18, float(gap_cm) * 0.01) + ((f2 & 16u) != 0u ? 0.16 : 0.0);
+        const float vis2 =
+            (d2_len <= end_gap + 0.08) ? 1.0 : TraceOpaque(x, l2 / d2_len, d2_len - end_gap);
+        out_e += e2 * vis2;
+    }
+    return out_e;
+}
+
+void main() {
+    const ivec3 f = ivec3(gl_GlobalInvocationID.xyz);
+    if (f.x >= int(FroxelW) || f.y >= int(FroxelH) || f.z >= int(FroxelD)) {
+        return;
+    }
+    if (f.z == 0) {
+        imageStore(froxel_out, f, vec4(0.0));
+        return;
+    }
+
+    // 3x3 dilated column max-depth culling: skips ~60-72% of froxels behind opaque geometry.
+    float tile_max_z = FroxelNear;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            const ivec2 c = clamp(f.xy + ivec2(dx, dy), ivec2(0),
+                                  ivec2(int(FroxelW) - 1, int(FroxelH) - 1));
+            tile_max_z = max(tile_max_z, texelFetch(fog_depth_cur, c, 0).r);
+        }
+    }
+    const float z_near_k = SliceToZ(float(f.z - 1));
+    if (z_near_k > tile_max_z * 1.12 + 0.8) {
+        imageStore(froxel_out, f, vec4(0.0));
+        return;
+    }
+
+    const vec2 uv = (vec2(f.xy) + 0.5) / vec2(FroxelW, FroxelH);
+    const float u_z = 0.25 + 0.50 * StratOffset3D(uvec3(f), 1u);
+    const float z_sample = SliceToZ(float(f.z - 1) + u_z);
+    const float z_center = SliceToZ(float(f.z) - 0.5);
+    const vec3 x = UvDepthToView(uv, z_sample);
+    const vec3 x_center = UvDepthToView(uv, z_center);
+    const float dist_cam = length(x);
+    const vec3 dir = x / max(dist_cam, 1e-4);
+
+    const uint world_set = WorldSetId();
+    vec4 dist, col, height, hcol;
+    const bool have_fog = FogSetResolve(world_set, dist, col, height, hcol);
+    const float amount = have_fog ? clamp(dist.x, 0.0, 1.0) : 0.0;
+    const bool has_table = have_fog && amount > 0.0 && dist.z > 0.0;
+
+    const float str = Strength();
+    const float shaft_raw = max(ShaftDensity(), 0.0);
+    // Smooth ergonomic response: clearly visible at default 0.15, dramatic at 0.71, never clips.
+    const float shaft_ctrl = shaft_raw > 0.0 ? (shaft_raw / (0.28 + 0.72 * shaft_raw)) : 0.0;
+
+    // 1. Area distance mist (refined gothic atmosphere; Hunter 1.5-3.5m stays 100% crisp).
+    const float area_ramp =
+        smoothstep(max(dist.y * 0.50, 4.0), max(dist.y * 1.20, 18.0), dist_cam);
+    const float sigma_area =
+        has_table ? min(amount * max(dist.z, 0.0) * 0.693147 * area_ramp * str * 0.78, 0.036) : 0.0;
+
+    // 2. Ground-hugging height mist (low-lying street/valley fog in 3D).
+    const vec3 w_off = WorldDir(x);
+    const float a2 =
+        has_table ? clamp(height.x * clamp(height.z * (w_off.y + height.w - height.y), 0.0, 1.0),
+                          0.0, 1.0)
+                  : 0.0;
+    const float sigma_height = a2 * 0.010 * smoothstep(3.5, 12.0, dist_cam) * str;
+
+    // 3. Directional moonlight / sunbeam scattering medium (concentrated in 3m..65m for crisp shafts).
+    const float shaft_env = smoothstep(2.8, 7.5, dist_cam) * exp(-dist_cam * 0.022);
+    const float sigma_shaft = 0.0095 * shaft_ctrl * str * shaft_env;
+
+    // 4. Local light volumetric medium (balanced so brickwork stays sharp while beams/halos glow!).
+    const float local_env = smoothstep(0.7, 1.8, dist_cam) * (1.0 - smoothstep(24.0, 40.0, dist_cam));
+    const float sigma_local = 0.0042 * str * local_env;
+
+    // Energy-conserving optical extinction (preserves rich dark Gothic shadows & architecture).
+    const float sigma_t = sigma_area + sigma_height + 0.30 * sigma_shaft + 0.08 * sigma_local;
+
+    // Unified world-set moon direction & color (100% aligned with PT shadows, zero set_id seams!).
+    const vec3 L = MoonDir(world_set);
+    const vec3 mc = dot(L, L) > 0.0 ? MoonColor(world_set) : vec3(0.0);
+    const float mc_luma = dot(mc, Lw);
+    const vec3 moon_norm = mc_luma > 1e-4 ? mc * (min(mc_luma, 1.25) / mc_luma) : vec3(0.0);
+
+    // A. Volumetric Moonlight / Sunset Godrays + Sunlit Mist (1 hardware-opaque RT ray).
+    vec3 in_moon = vec3(0.0);
+    vec3 in_shaft_only = vec3(0.0);
+    float moon_vis = 0.0;
+    if (mc_luma > 1e-4 && (sigma_shaft + sigma_area + sigma_height) > 1e-6) {
+        moon_vis = TraceOpaque(x, L, 130.0);
+        const float cos_m = dot(dir, L);
+        // Tighter dual-lobe Mie forward scattering: sharp glowing sunbeams cutting past spires
+        // while keeping distant Gothic spire silhouettes readable against the moon disc.
+        const float phase_shaft =
+            min(0.76 * HG4Pi(cos_m, 0.76) + 0.24 * HG4Pi(cos_m, 0.25), 3.4);
+        const float phase_mist = min(0.50 * HG4Pi(cos_m, 0.56) + 0.50, 2.0);
+        const vec3 shaft_tint =
+            has_table ? mix(moon_norm, max(col.rgb * 2.0, moon_norm * 0.65), 0.14) : moon_norm;
+        in_shaft_only = moon_vis * sigma_shaft * shaft_tint * (phase_shaft * 1.05);
+        const vec3 mist_sun_col =
+            has_table ? mix(col.rgb * 1.05, moon_norm * 0.36, 0.42) : moon_norm * 0.30;
+        in_moon = in_shaft_only + moon_vis * (sigma_area + sigma_height) * mist_sun_col * phase_mist;
+
+        // Indoor painted-window portal shafts (only when blocked from moon and portals exist).
+        if ((LightFlags() & LightPortals) != 0u && moon_vis < 0.5 && shaft_ctrl > 0.0 &&
+            dist_cam < 42.0) {
+            const float pvis = PortalVisibility(x, L);
+            if (pvis > 0.0) {
+                const vec3 p_shaft = pvis * sigma_shaft * moon_norm * (phase_shaft * 2.8);
+                in_shaft_only += p_shaft;
+                in_moon += p_shaft;
+            }
+        }
+    }
+
+    // B. Local Volumetric Lighting — Bonfires, Barred Windows, Lanterns, Streetlamps, Torches.
+    vec3 in_lamp = vec3(0.0);
+    bool hit_mobile = false;
+    if ((LightFlags() & LightLamps) != 0u && LampScale() > 0.0 &&
+        (sigma_local + sigma_area + sigma_height) > 1e-6 && dist_cam < 40.0) {
+        const vec3 ls = LocalLightScatter(x, dir, dist_cam, hit_mobile);
+        if (dot(ls, ls) > 1e-10) {
+            const vec3 local_albedo =
+                has_table ? mix(vec3(1.0), clamp(col.rgb * 2.5 + 0.5, 0.5, 1.0), 0.10) : vec3(1.0);
+            vec3 raw_lamp =
+                ls * LampScale() * local_albedo * (sigma_local * 1.9 + (sigma_area + sigma_height) * 0.60);
+            // Smooth HDR knee keeps brickwork/iron bars crisp next to blazing windows & bonfires.
+            raw_lamp /= (1.0 + 0.55 * max(dot(raw_lamp, Lw), 0.0));
+            in_lamp = raw_lamp;
+        }
+    }
+
+    // C. Smooth Ambient Sky / Area Mist — zero redundant upward rays when moon_vis == 1!
+    vec3 in_amb = vec3(0.0);
+    const float sigma_mist = sigma_area + sigma_height;
+    if (sigma_mist > 1e-6) {
+        float sky_open = 1.0;
+        // Only trace short 18m overhead zenith ray on shadowed mid/near air to keep indoor rooms
+        // dark without introducing wide-hemisphere random static.
+        if (moon_vis < 0.5 && dist_cam < 48.0) {
+            const float u1 = StratOffset3D(uvec3(f), 3u);
+            const float u2 = StratOffset3D(uvec3(f), 7u);
+            const float wy = 0.90 + 0.10 * u1;
+            const float r = sqrt(max(1.0 - wy * wy, 0.0));
+            const float phi = 2.0 * Pi * u2;
+            const vec3 up_v = ViewDir(vec3(r * cos(phi), wy, r * sin(phi)));
+            sky_open = TraceOpaque(x, up_v, 18.0);
+        }
+        const float amb_vis = 0.14 + 0.86 * sky_open;
+        const float hf = sigma_height / max(sigma_mist, 1e-6);
+        vec3 base_mist = has_table ? mix(col.rgb, hcol.rgb, hf) : MeanSkyColor() * 0.10;
+        if (SkyScale() > 0.0) {
+            const vec3 msky = MeanSkyColor();
+            if (dot(msky, msky) > 1e-6) {
+                base_mist = mix(base_mist, msky * 0.25, 0.16);
+            }
+        }
+        // Restrained shadowed-air ambient gives sunlit volumetric beams unmistakable 3D pop!
+        in_amb = sigma_mist * base_mist * (amb_vis * 0.42);
+    }
+
+    const uint dbg = Debug();
+    const vec3 cur_scatter = dbg == 2u ? in_lamp
+                           : dbg == 3u ? in_amb
+                           : dbg == 4u ? in_moon
+                           : dbg == 6u ? in_shaft_only
+                                       : (in_moon + in_lamp + in_amb);
+    vec4 cur = vec4(max(cur_scatter, vec3(0.0)), max(sigma_t, 0.0));
+    if (!FiniteVec(cur.rgb) || isnan(cur.a) || isinf(cur.a)) {
+        cur = vec4(0.0);
+    }
+
+    // 3D Temporal Reprojection with fast-path depth-disocclusion check (1 fetch on ~92% of air;
+    // falls back to 4 cardinals only at silhouette edges so silhouettes never drop history!) and
+    // steady motion-aware EMA (never breaks on 1-SPP flips).
+    if ((Flags() & FlagHistory) != 0u) {
+        const vec3 prev_v = vec3(dot(reproject[0], vec4(x_center, 1.0)),
+                                 dot(reproject[1], vec4(x_center, 1.0)),
+                                 dot(reproject[2], vec4(x_center, 1.0)));
+        if (prev_v.z >= FroxelNear * 0.9 && prev_v.z <= FroxelFar * 1.05) {
+            const vec2 prev_uv = ViewToUv(prev_v, prev_proj);
+            if (all(greaterThanEqual(prev_uv, vec2(0.002))) &&
+                all(lessThanEqual(prev_uv, vec2(0.998)))) {
+                const ivec2 max_fc = ivec2(int(FroxelW) - 1, int(FroxelH) - 1);
+                const ivec2 pfc = clamp(ivec2(prev_uv * vec2(FroxelW, FroxelH)), ivec2(0), max_fc);
+                float prev_max_z = texelFetch(fog_depth_prev, pfc, 0).r;
+                if (prev_v.z > prev_max_z * 1.12 + 1.0) {
+                    const ivec2 cards[4] =
+                        ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+                    for (int n = 0; n < 4; ++n) {
+                        prev_max_z = max(prev_max_z,
+                                         texelFetch(fog_depth_prev,
+                                                    clamp(pfc + cards[n], ivec2(0), max_fc), 0)
+                                             .r);
+                    }
+                }
+                if (prev_v.z <= prev_max_z * 1.12 + 1.0) {
+                    const vec4 prev_val = texture(froxel_prev, vec3(prev_uv, ZToSlabW(prev_v.z)));
+                    if (FiniteVec(prev_val.rgb) && !isnan(prev_val.a) && !isinf(prev_val.a)) {
+                        const float uv_move = length(prev_uv - uv);
+                        float alpha = mix(0.06, 0.16, smoothstep(0.002, 0.025, uv_move));
+                        if (hit_mobile) {
+                            alpha = max(alpha, 0.22);
+                        }
+                        cur = mix(prev_val, cur, alpha);
+                    }
+                }
+            }
+        }
+    }
+
+    cur = clamp(cur, vec4(0.0), vec4(24.0, 24.0, 24.0, 2.0));
+    imageStore(froxel_out, f, cur);
+}
+
+// =================================================================================================
+// PASS 2: RT_FOG_INTEGRATE — Front-to-Back Analytical Beer-Lambert Integration (128x72)
+// =================================================================================================
+#elif defined(RT_FOG_INTEGRATE)
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform texture3D froxel_in;
+layout(binding = 2, rgba16f) uniform writeonly image3D froxel_accum;
+
+// Fast 5-tap cross XY filter on slice sk (skips culled empty froxels behind walls):
+// paired with the free 3-tap Z filter below, gives smooth 15-froxel 3D filtering at 5 fetches/slice.
+vec4 FilterSliceXY(ivec2 fc, ivec2 max_xy, int sk) {
+    const vec4 c0 = texelFetch(froxel_in, ivec3(fc, sk), 0);
+    vec4 acc = c0 * 0.44;
+    float wsum = 0.44;
+    const ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+    for (int n = 0; n < 4; ++n) {
+        const vec4 cn = texelFetch(froxel_in, ivec3(clamp(fc + offs[n], ivec2(0), max_xy), sk), 0);
+        if (cn.a > 1e-6 || dot(cn.rgb, vec3(1.0)) > 1e-6) {
+            acc += cn * 0.14;
+            wsum += 0.14;
+        }
+    }
+    return acc / wsum;
+}
+
+void main() {
+    const ivec2 fc = ivec2(gl_GlobalInvocationID.xy);
+    if (fc.x >= int(FroxelW) || fc.y >= int(FroxelH)) {
+        return;
+    }
+    imageStore(froxel_accum, ivec3(fc, 0), vec4(0.0, 0.0, 0.0, 1.0));
+
+    vec3 accum_scatter = vec3(0.0);
+    float accum_T = 1.0;
+    float prev_z = FroxelNear;
+
+    const ivec2 max_xy = ivec2(int(FroxelW) - 1, int(FroxelH) - 1);
+    vec4 slice_prev = vec4(0.0);
+    vec4 slice_cur = FilterSliceXY(fc, max_xy, 1);
+    vec4 slice_next = (int(FroxelD) > 2) ? FilterSliceXY(fc, max_xy, 2) : vec4(0.0);
+    for (int k = 1; k < int(FroxelD); ++k) {
+        const float cur_z = SliceToZ(float(k));
+        const float dz = cur_z - prev_z;
+        prev_z = cur_z;
+
+        if (k > 1) {
+            slice_prev = slice_cur;
+            slice_cur = slice_next;
+            slice_next = (k + 1 < int(FroxelD)) ? FilterSliceXY(fc, max_xy, k + 1) : vec4(0.0);
+        }
+        // Smooth 3-tap Z filter across active (non-culled) adjacent slices: eliminates froxel
+        // depth-jitter boiling without leaking scatter behind solid walls.
+        vec4 s = slice_cur * 0.64;
+        float wz = 0.64;
+        if (k > 1 && (slice_prev.a > 1e-6 || dot(slice_prev.rgb, vec3(1.0)) > 1e-6)) {
+            s += slice_prev * 0.18;
+            wz += 0.18;
+        }
+        if (k + 1 < int(FroxelD) &&
+            (slice_next.a > 1e-6 || dot(slice_next.rgb, vec3(1.0)) > 1e-6)) {
+            s += slice_next * 0.18;
+            wz += 0.18;
+        }
+        s /= wz;
+
+        const float sigma = max(s.a, 0.0);
+        const float slice_T = exp(-sigma * dz);
+        const vec3 slice_scatter =
+            sigma > 1e-5 ? s.rgb * ((1.0 - slice_T) / sigma) : s.rgb * dz;
+        accum_scatter += accum_T * slice_scatter;
+        accum_T *= slice_T;
+
+        imageStore(froxel_accum, ivec3(fc, k), vec4(accum_scatter, accum_T));
+    }
+}
+
+// =================================================================================================
+// PASS 3: RT_FOG_APPLY — Full-Res Single Hardware 3D Trilinear Lookup + Far Analytical Tail
+// =================================================================================================
+#elif defined(RT_FOG_APPLY)
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(binding = 0) uniform texture2D depth_tex;
+layout(binding = 1, rgba16f) uniform image2D scene_img;
+layout(binding = 6) uniform sampler3D froxel_accum;
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 sz = ivec2(Size());
+    if (pixel.x >= sz.x || pixel.y >= sz.y) {
+        return;
+    }
+
+    const float depth = texelFetch(depth_tex, pixel, 0).r;
+    const vec3 vp = PixelToView(vec2(pixel), depth);
+    const bool is_sky = (depth >= 1.0) || isnan(depth) || !FiniteVec(vp) ||
+                        !(length(vp) < 6.0e4) ||
+                        ((LightFlags() & LightDome) != 0u && IsDome(vp));
+
+    const vec2 uv = clamp((vec2(pixel) + 0.5 - Jitter()) / Size(), vec2(0.001), vec2(0.999));
+    // Sky pixels sample volumetric shafts up to 70m (slicing past Gothic spires/towers while
+    // preserving the vivid painted clouds & moon disc behind them!).
+    const float z_sample = is_sky ? 70.0 : clamp(vp.z, FroxelNear, FroxelFar);
+    const vec4 vol = texture(froxel_accum, vec3(uv, ZToSliceW(z_sample)));
+    if (!FiniteVec(vol.rgb) || isnan(vol.a) || isinf(vol.a)) {
+        return;
+    }
+
+    vec3 in_scatter = max(vol.rgb, vec3(0.0));
+    float T = clamp(vol.a, 0.0, 1.0);
+
+    // Smooth analytical extension for distant Gothic silhouettes beyond FroxelFar (96m..2000m).
+    if (!is_sky && vp.z > FroxelFar) {
+        vec4 dist, col, height, hcol;
+        const uint world_set = WorldSetId();
+        if (FogSetResolve(world_set, dist, col, height, hcol) && dist.x > 0.0 && dist.z > 0.0) {
+            const float surface_dist = min(length(vp), 2000.0);
+            const float t_far_start = Transmittance(FroxelFar, dist);
+            const float t_surface = Transmittance(surface_dist, dist);
+            const float t_ratio = clamp(t_surface / max(t_far_start, 1e-4), 0.0, 1.0);
+            const float t_extra = mix(1.0, t_ratio, clamp(dist.x * Strength() * 0.58, 0.0, 0.72));
+            const vec3 L = MoonDir(world_set);
+            const vec3 mc = dot(L, L) > 0.0 ? MoonColor(world_set) : vec3(0.0);
+            const float mc_luma = dot(mc, Lw);
+            const vec3 moon_norm =
+                mc_luma > 1e-4 ? mc * (min(mc_luma, 1.25) / mc_luma) : vec3(0.0);
+            const vec3 far_col = mix(col.rgb * 0.75, moon_norm * 0.26, 0.28);
+            in_scatter += T * (1.0 - t_extra) * far_col;
+            T *= t_extra;
+        }
+    }
+
+    const uint dbg = Debug();
+    if (dbg != 0u) {
+        const vec3 dbg_out = dbg == 5u ? vec3(1.0 - T) : in_scatter;
+        imageStore(scene_img, pixel, vec4(dbg_out, 1.0));
+        return;
+    }
+
+    const vec4 scene = imageLoad(scene_img, pixel);
+    if (!FiniteVec(scene.rgb)) {
+        return;
+    }
+
+    vec3 out_rgb;
+    if (is_sky) {
+        // Keep Bloodborne's painted sunset/night clouds rich & moody while glowing volumetric
+        // shafts slice dramatically through spire gaps.
+        const float scene_luma = max(dot(scene.rgb, Lw), 0.0);
+        const float sky_guard = 1.0 / (1.0 + 1.15 * scene_luma);
+        out_rgb = scene.rgb * mix(1.0, T, 0.16) + in_scatter * (0.46 * sky_guard);
+    } else {
+        // Gentle HDR soft-shoulder keeps distant Gothic spires directly in front of the moon
+        // readable as iconic moody silhouettes bathed in golden volumetric haze.
+        const float sc_luma = max(dot(in_scatter, Lw), 0.0);
+        const vec3 sc_safe = in_scatter / (1.0 + 0.35 * sc_luma);
+        out_rgb = scene.rgb * T + sc_safe;
+    }
+
+    if (!FiniteVec(out_rgb)) {
+        return;
+    }
+    imageStore(scene_img, pixel, vec4(out_rgb, scene.a));
+}
+
+#endif

@@ -1,0 +1,247 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(local_size_x = 64) in;
+
+const uint MaxSurfaceTextures = 1024u;
+const uint SpecialTransparent = 0xFFFFFFFFu;
+const uint SpecialOpaque = 0xFFFFFFFEu;
+const uint Format4State = 2u;
+
+layout(binding = 0, std430) readonly buffer UvPool { uint uv_pool[]; };
+layout(binding = 1, std430) writeonly buffer Output { uint out_words[]; };
+layout(set = 1, binding = 0) uniform sampler2D surface_textures[MaxSurfaceTextures];
+
+layout(push_constant) uniform Constants {
+    uint uv_base;
+    uint triangle_count;
+    uint data_word_offset;
+    uint record_word_offset;
+    uint index_word_offset;
+    uint texture_slot;
+    uint level;
+    float alpha_ref;
+    uint alpha_channel;
+};
+
+// Conservative BC-safe coverage classification: a micro-triangle is baked solid (1u) or open (0u)
+// only when the sampled coverage strictly proves the entire micro-triangle lies away from the alpha
+// edge; everything else stays unknown (3u) so hardware runs the exact per-texel mip-0 alpha test.
+// Bit 2 (4u) of alpha_channel marks 1-bit binary-alpha formats (BC1_RGBA / 5551) whose mip levels
+// > 0 are hard-thresholded to 0 or 1 and must never be trusted for sub-texel coverage.
+float BakeLod;
+float BakeOpaqueMin;
+float BakeTransMax;
+
+float SampleAlpha(vec2 uv) {
+    return textureLod(surface_textures[nonuniformEXT(texture_slot)], uv, BakeLod)[alpha_channel & 3u];
+}
+
+// 1 solid, 0 open, 2 mixed/edge (forces 3u unknown -> exact mip-0 any-hit alpha test).
+uint Classify(float alpha) {
+    if (alpha >= BakeOpaqueMin) {
+        return 1u;
+    }
+    return alpha <= BakeTransMax ? 0u : 2u;
+}
+
+uint CurveIndex(float u, float v, uint lvl) {
+    u = clamp(u, 0.0, 1.0);
+    v = clamp(v, 0.0, 1.0);
+    const uint n = 1u << lvl;
+    const float fu = u * float(n);
+    const float fv = v * float(n);
+    uint iu = uint(fu);
+    uint iv = uint(fv);
+    const float uf = fu - float(iu);
+    const float vf = fv - float(iv);
+    if (iu >= n) {
+        iu = n - 1u;
+    }
+    if (iv >= n) {
+        iv = n - 1u;
+    }
+    const uint iuv = iu + iv;
+    if (iuv >= n) {
+        iu -= iuv - n + 1u;
+    }
+    uint iw = ~(iu + iv);
+    if (uf + vf >= 1.0 && iuv < n - 1u) {
+        --iw;
+    }
+    uint b0 = ~(iu ^ iw);
+    b0 &= (n - 1u);
+    const uint t = (iu ^ iv) & b0;
+    uint f = t;
+    f ^= f >> 1u;
+    f ^= f >> 2u;
+    f ^= f >> 4u;
+    f ^= f >> 8u;
+    uint b1 = ((f ^ iu) & ~b0) | t;
+    b0 = (b0 | (b0 << 8u)) & 0x00ff00ffu;
+    b0 = (b0 | (b0 << 4u)) & 0x0f0f0f0fu;
+    b0 = (b0 | (b0 << 2u)) & 0x33333333u;
+    b0 = (b0 | (b0 << 1u)) & 0x55555555u;
+    b1 = (b1 | (b1 << 8u)) & 0x00ff00ffu;
+    b1 = (b1 | (b1 << 4u)) & 0x0f0f0f0fu;
+    b1 = (b1 | (b1 << 2u)) & 0x33333333u;
+    b1 = (b1 | (b1 << 1u)) & 0x55555555u;
+    return b0 | (b1 << 1u);
+}
+
+void main() {
+    const uint t = gl_GlobalInvocationID.x;
+    if (t >= triangle_count) {
+        return;
+    }
+    const uint micro = 1u << (2u * level);
+    const uint words = max(1u, micro * 2u / 32u);
+    const uint data_word = data_word_offset + t * words;
+    out_words[record_word_offset + t * 2u] = t * words * 4u;
+    out_words[record_word_offset + t * 2u + 1u] = level | (Format4State << 16u);
+    const vec2 uv0 = unpackHalf2x16(uv_pool[uv_base + t * 8u]);
+    const vec2 uv1 = unpackHalf2x16(uv_pool[uv_base + t * 8u + 1u]);
+    const vec2 uv2 = unpackHalf2x16(uv_pool[uv_base + t * 8u + 2u]);
+    uint opaque_lo = 0u, opaque_hi = 0u, trans_lo = 0u, trans_hi = 0u;
+    uint state_words[32];
+    for (uint w = 0u; w < 32u; ++w) {
+        state_words[w] = 0u;
+    }
+    const uint n = 1u << (level + 2u);
+    bool any_opaque = false, any_transparent = false;
+    const bool textured = texture_slot != 0u && texture_slot < MaxSurfaceTextures;
+    const bool binary_alpha_mips = (alpha_channel & 4u) != 0u;
+    BakeLod = 0.0;
+    BakeOpaqueMin = 0.995;
+    BakeTransMax = 0.005;
+    bool safe_to_classify = false;
+    if (textured) {
+        const vec2 size = vec2(textureSize(surface_textures[nonuniformEXT(texture_slot)], 0));
+        const int levels = textureQueryLevels(surface_textures[nonuniformEXT(texture_slot)]);
+        const float edge = max(max(length((uv1 - uv0) * size), length((uv2 - uv0) * size)),
+                               length((uv2 - uv1) * size));
+        if (binary_alpha_mips) {
+            // 1-bit binary alpha formats (BC1_RGBA / 5551) hard-threshold mip > 0 to 0 or 1,
+            // erasing thin grass blades or filling gaps into solid blocks. Never trust mip > 0:
+            // only classify at mip 0 when the n x n bilinear grid covers every mip-0 texel.
+            if (edge <= float(n) * 1.25) {
+                safe_to_classify = true;
+                BakeLod = 0.0;
+                BakeOpaqueMin = 0.995;
+                BakeTransMax = 0.005;
+            }
+        } else {
+            const float need_lod = max(0.0, log2(max(edge / float(n), 1.0)));
+            // Only classify when the mip chain actually covers the sample cell footprint within
+            // 8-bit mip precision (lod <= 3); coarser mips average 256+ texels and hide blades.
+            const float max_lod = min(float(max(levels - 1, 0)), 3.0);
+            if (need_lod <= max_lod + 0.5) {
+                safe_to_classify = true;
+                BakeLod = min(need_lod, max_lod);
+                if (BakeLod > 1.5) {
+                    BakeOpaqueMin = 0.992;
+                    BakeTransMax = 0.008;
+                } else if (BakeLod > 0.25) {
+                    BakeOpaqueMin = 0.96;
+                    BakeTransMax = 0.03;
+                } else {
+                    BakeOpaqueMin = 0.98;
+                    BakeTransMax = 0.02;
+                }
+            }
+        }
+        BakeOpaqueMin = max(BakeOpaqueMin, min(alpha_ref + 0.30, 0.995));
+        BakeTransMax = min(BakeTransMax, max(alpha_ref - 0.30, 0.005));
+    }
+    if (!safe_to_classify) {
+        for (uint w = 0u; w < words; ++w) {
+            out_words[data_word + w] = 0xFFFFFFFFu;
+        }
+        out_words[index_word_offset + t] = t;
+        return;
+    }
+    if (level <= 3u) {
+        for (uint j = 0u; j < n; ++j) {
+            for (uint i = 0u; i + j < n; ++i) {
+                const float u0 = (float(i) + 0.33333334) / float(n);
+                const float v0 = (float(j) + 0.33333334) / float(n);
+                const vec2 uv_a = uv0 * (1.0 - u0 - v0) + uv1 * u0 + uv2 * v0;
+                const uint ca = Classify(SampleAlpha(uv_a));
+                const uint ka = CurveIndex(u0, v0, level);
+                const uint bita = 1u << (ka & 31u);
+                if (ca != 0u) {
+                    if (ka < 32u) opaque_lo |= bita; else opaque_hi |= bita;
+                }
+                if (ca != 1u) {
+                    if (ka < 32u) trans_lo |= bita; else trans_hi |= bita;
+                }
+                if (i + j + 1u < n) {
+                    const float u1 = (float(i) + 0.66666667) / float(n);
+                    const float v1 = (float(j) + 0.66666667) / float(n);
+                    const vec2 uv_b = uv0 * (1.0 - u1 - v1) + uv1 * u1 + uv2 * v1;
+                    const uint cb = Classify(SampleAlpha(uv_b));
+                    const uint kb = CurveIndex(u1, v1, level);
+                    const uint bitb = 1u << (kb & 31u);
+                    if (cb != 0u) {
+                        if (kb < 32u) opaque_lo |= bitb; else opaque_hi |= bitb;
+                    }
+                    if (cb != 1u) {
+                        if (kb < 32u) trans_lo |= bitb; else trans_hi |= bitb;
+                    }
+                }
+            }
+        }
+        bool all_opaque = true, all_transparent = true;
+        for (uint k = 0u; k < micro; ++k) {
+            const uint bit = 1u << (k & 31u);
+            const bool o = ((k < 32u ? opaque_lo : opaque_hi) & bit) != 0u;
+            const bool tr = ((k < 32u ? trans_lo : trans_hi) & bit) != 0u;
+            const uint state = (o && !tr) ? 1u : (tr && !o) ? 0u : 3u;
+            all_opaque = all_opaque && state == 1u;
+            all_transparent = all_transparent && state == 0u;
+            state_words[k / 16u] |= state << ((k % 16u) * 2u);
+        }
+        for (uint w = 0u; w < words; ++w) {
+            out_words[data_word + w] = state_words[w];
+        }
+        out_words[index_word_offset + t] = all_opaque ? SpecialOpaque
+                                           : all_transparent ? SpecialTransparent : t;
+    } else {
+        for (uint w = 0u; w < words; ++w) {
+            uint word = 0u;
+            for (uint s = 0u; s < 16u; ++s) {
+                const uint k = w * 16u + s;
+                uint o = 0u, tr = 0u;
+                for (uint j = 0u; j < n; ++j) {
+                    for (uint i = 0u; i + j < n; ++i) {
+                        const float u0 = (float(i) + 0.33333334) / float(n);
+                        const float v0 = (float(j) + 0.33333334) / float(n);
+                        if (CurveIndex(u0, v0, level) == k) {
+                            const vec2 uv_a = uv0 * (1.0 - u0 - v0) + uv1 * u0 + uv2 * v0;
+                            const uint ca = Classify(SampleAlpha(uv_a));
+                            if (ca != 0u) o = 1u;
+                            if (ca != 1u) tr = 1u;
+                        }
+                        if (i + j + 1u < n) {
+                            const float u1 = (float(i) + 0.66666667) / float(n);
+                            const float v1 = (float(j) + 0.66666667) / float(n);
+                            if (CurveIndex(u1, v1, level) == k) {
+                                const vec2 uv_b = uv0 * (1.0 - u1 - v1) + uv1 * u1 + uv2 * v1;
+                                const uint cb = Classify(SampleAlpha(uv_b));
+                                if (cb != 0u) o = 1u;
+                                if (cb != 1u) tr = 1u;
+                            }
+                        }
+                    }
+                }
+                const uint state = (o == 1u && tr == 0u) ? 1u : (tr == 1u && o == 0u) ? 0u : 3u;
+                any_opaque = any_opaque || state != 0u;
+                any_transparent = any_transparent || state != 1u;
+                word |= state << (s * 2u);
+            }
+            out_words[data_word + w] = word;
+        }
+        out_words[index_word_offset + t] = !any_transparent ? SpecialOpaque
+                                           : !any_opaque ? SpecialTransparent : t;
+    }
+}

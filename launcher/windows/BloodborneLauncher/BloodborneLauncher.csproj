@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <RollForward>Major</RollForward>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>Yharnam Traced</AssemblyName>
+    <RootNamespace>BloodborneLauncher</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Version>1.0.0</Version>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The source fingerprint the builder writes beside the exe; shared so both agree on it. -->
+    <Compile Include="..\Shared\SourceStamp.cs" Link="Core\SourceStamp.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="app.ico" />
+    <EmbeddedResource Include="Localization\*.json" LogicalName="BloodborneLauncher.Localization.%(Filename)%(Extension)" />
+    <Resource Include="yharnam-crimson.ico" />
+    <Resource Include="yharnam-moonlight.ico" />
+    <Resource Include="yharnam-ember.ico" />
+    <Resource Include="yharnam-nightmare.ico" />
+    <Resource Include="Assets\discord-logo.png" />
+    <Resource Include="Assets\yharnam-emblem.png" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="WPF-UI" Version="4.3.0" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// bbport: frame generation's composition (vk_frame_generation.h). The generated frame was
+// interpolated from frames without the UI; the UI is taken from the real frame where it is drawn:
+// where the final frame differs from its HUD-less copy. The test looks at the 3x3 neighbourhood
+// (cached in shared memory) so the soft edges and glow around text and gauges come whole from
+// one frame. Optionally fuses post_process.frag so the composed frame writes straight into the
+// generated presentation frame without an RGBA16F intermediate or second render pass.
+#version 450
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D real_tex;      // the final frame, with the UI
+layout(binding = 1) uniform sampler2D hudless_tex;   // the same frame before the UI
+layout(binding = 2) uniform sampler2D generated_tex; // interpolated between HUD-less frames
+layout(binding = 3) uniform writeonly image2D out_img;
+layout(push_constant) uniform Params {
+    float threshold;  // a difference above this is UI
+    float gamma_val;  // post_process.frag gamma (1.0 default)
+    uint apply_pp;    // 1: apply post-process and write directly to presentation frame
+    uint hdr;         // post_process.frag hdr flag
+    uint srgb_input;  // post_process.frag srgb_input flag
+};
+
+shared float s_diff[10][18];
+
+const float cutoff = 0.0031308, a = 1.055, b = 0.055, d = 12.92;
+vec3 ApplyGamma(vec3 rgb) {
+    rgb = max(rgb, vec3(0.0));
+    return mix(
+        a * pow(rgb, vec3(1.0 / (2.4 + 1.0 - gamma_val))) - b,
+        d * rgb / gamma_val,
+        lessThan(rgb, vec3(cutoff))
+    );
+}
+
+vec3 ApplyDegamma(vec3 rgb) {
+    return mix(
+        pow(max(rgb + b, 0.0) / a, vec3(2.4)),
+        rgb / d,
+        lessThan(rgb, vec3(d * cutoff))
+    );
+}
+
+float SampleDiff(ivec2 pixel, ivec2 size) {
+    const ivec2 p = clamp(pixel, ivec2(0), size - 1);
+    const vec3 diff = abs(texelFetch(real_tex, p, 0).rgb - texelFetch(hudless_tex, p, 0).rgb);
+    return max(diff.r, max(diff.g, diff.b));
+}
+
+void main() {
+    const ivec2 size = imageSize(out_img);
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 clamped = clamp(pixel, ivec2(0), size - 1);
+    const uint lx = gl_LocalInvocationID.x;
+    const uint ly = gl_LocalInvocationID.y;
+
+    // Load the interior 16x8 tile (retaining `real` for the output blend).
+    const vec3 real = texelFetch(real_tex, clamped, 0).rgb;
+    const vec3 hudless = texelFetch(hudless_tex, clamped, 0).rgb;
+    const vec3 d0 = abs(real - hudless);
+    s_diff[ly + 1u][lx + 1u] = max(d0.r, max(d0.g, d0.b));
+
+    // Load the 52 one-pixel halo cells around the 16x8 tile.
+    const uint tid = gl_LocalInvocationIndex;
+    if (tid < 52u) {
+        const ivec2 tile_origin = ivec2(gl_WorkGroupID.xy) * ivec2(16, 8) - ivec2(1, 1);
+        uint sx, sy;
+        if (tid < 18u) {
+            sx = tid;
+            sy = 0u;
+        } else if (tid < 36u) {
+            sx = tid - 18u;
+            sy = 9u;
+        } else if (tid < 44u) {
+            sx = 0u;
+            sy = (tid - 36u) + 1u;
+        } else {
+            sx = 17u;
+            sy = (tid - 44u) + 1u;
+        }
+        s_diff[sy][sx] = SampleDiff(tile_origin + ivec2(int(sx), int(sy)), size);
+    }
+
+    barrier();
+
+    if (any(greaterThanEqual(pixel, size))) {
+        return;
+    }
+
+    float ui = 0.0;
+    for (uint dy = 0u; dy < 3u; ++dy) {
+        ui = max(ui, max(s_diff[ly + dy][lx], max(s_diff[ly + dy][lx + 1u], s_diff[ly + dy][lx + 2u])));
+    }
+
+    const vec3 generated = texelFetch(generated_tex, pixel, 0).rgb;
+    const float weight = smoothstep(threshold, threshold * 3.0, ui);
+    vec3 color = mix(generated, real, weight);
+    if (apply_pp != 0u && hdr == 0u) {
+        if (srgb_input != 0u) {
+            color = ApplyDegamma(color);
+        }
+        color = ApplyGamma(color);
+    }
+    imageStore(out_img, pixel, vec4(color, 1.0));
+}
