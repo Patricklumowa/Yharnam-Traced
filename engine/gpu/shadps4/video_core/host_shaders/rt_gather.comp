@@ -60,26 +60,51 @@ vec3 Rebase(DrawRecord r, vec3 v, float w) {
                 dot(r.rebase[2].xyz, v) + r.rebase[2].w * w);
 }
 
+void TestNormalCand(vec3 cand, float inv_len, vec3 flat_n, inout float best_dot, inout vec3 best) {
+    const vec3 n = cand * inv_len;
+    const float d = dot(n, flat_n);
+    const float ad = abs(d);
+    if (ad > best_dot) {
+        best_dot = ad;
+        best = d < 0.0 ? -n : n;
+    }
+}
+
 uint PickNormal(DrawRecord r, uvec2 packed, vec3 flat_n) {
-    const vec3 a = unpackSnorm4x8(packed.x).xyz;
-    const vec3 b = unpackSnorm4x8(packed.y).xyz;
+    if ((packed.x | packed.y) == 0u) {
+        return 0u;
+    }
     vec3 best = vec3(0.0);
     float best_dot = 0.5;
-    vec3 c[4] = vec3[4](a, b, ToView(a), ToView(b));
-    if ((r.flags & 32u) != 0u) {
-        for (int i = 0; i < 4; ++i) {
-            c[i] = Rebase(r, c[i], 0.0);
+    const bool do_rebase = (r.flags & 32u) != 0u;
+    if (packed.x != 0u) {
+        const vec3 a = unpackSnorm4x8(packed.x).xyz;
+        const float la2 = dot(a, a);
+        if (la2 >= 1e-6) {
+            const float inv_la = inversesqrt(la2);
+            vec3 c0 = a;
+            vec3 c2 = ToView(a);
+            if (do_rebase) {
+                c0 = Rebase(r, c0, 0.0);
+                c2 = Rebase(r, c2, 0.0);
+            }
+            TestNormalCand(c0, inv_la, flat_n, best_dot, best);
+            TestNormalCand(c2, inv_la, flat_n, best_dot, best);
         }
     }
-    for (int i = 0; i < 4; ++i) {
-        if (dot(c[i], c[i]) < 1e-6) {
-            continue;
-        }
-        const vec3 n = normalize(c[i]);
-        const float d = dot(n, flat_n);
-        if (abs(d) > best_dot) {
-            best_dot = abs(d);
-            best = d < 0.0 ? -n : n;
+    if (packed.y != 0u) {
+        const vec3 b = unpackSnorm4x8(packed.y).xyz;
+        const float lb2 = dot(b, b);
+        if (lb2 >= 1e-6) {
+            const float inv_lb = inversesqrt(lb2);
+            vec3 c1 = b;
+            vec3 c3 = ToView(b);
+            if (do_rebase) {
+                c1 = Rebase(r, c1, 0.0);
+                c3 = Rebase(r, c3, 0.0);
+            }
+            TestNormalCand(c1, inv_lb, flat_n, best_dot, best);
+            TestNormalCand(c3, inv_lb, flat_n, best_dot, best);
         }
     }
     return dot(best, best) > 0.5 ? packSnorm4x8(vec4(best, 0.0)) : 0u;
