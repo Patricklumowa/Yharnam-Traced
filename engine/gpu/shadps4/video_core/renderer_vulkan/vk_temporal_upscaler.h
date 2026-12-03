@@ -314,7 +314,6 @@ private:
     std::unique_ptr<DlssGuides> rr_guides;
     bool rr_linearize = true;
     bool rr_active = false;
-    bool rr_failed = false;
     bool fsr4_failed = false;
     bool fsr4_building = false; ///< FSR 4's model is built in the background: FSR 3.1 until then
     VideoCore::UniqueImage motion_image;
