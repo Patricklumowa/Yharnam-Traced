@@ -27,6 +27,7 @@ public:
     [[nodiscard]] bool Available() const noexcept;
     /// Optional NVIDIA DLSS Ray Reconstruction (nvngx_dlssd.dll) availability.
     [[nodiscard]] bool RayReconstructionAvailable() const noexcept;
+    [[nodiscard]] bool UsingRayReconstruction() const noexcept;
 
     /// Records DLSS into `frame.cmdbuf` (the frame's preset picks the DLSS quality mode).
     /// False when DLSS cannot run; Problem() says why.
