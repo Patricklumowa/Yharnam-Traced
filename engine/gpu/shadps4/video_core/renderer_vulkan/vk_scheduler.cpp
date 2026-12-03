@@ -126,8 +126,9 @@ vk::CommandBuffer BeginCommandBuffer(CommandPool& pool) {
 
 } // namespace
 
-Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
-    : instance{instance}, work_semaphore{instance}, command_pool{instance, &work_semaphore} {
+Scheduler::Scheduler(const Instance& instance, bool threaded_recording, bool use_present_queue_)
+    : instance{instance}, work_semaphore{instance}, command_pool{instance, &work_semaphore},
+      use_present_queue{use_present_queue_} {
     crumb_stream = Breadcrumbs::NewStream(
         instance, threaded_recording ? "draws: game and presenter" : "presentation");
     // bbport: BB_VK_RECORD_THREAD=0 records on the calling thread.
@@ -1013,7 +1014,8 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         SubmitAsync(info);
         return;
     }
-    std::scoped_lock lk{submit_mutex};
+    const bool on_present_queue = use_present_queue && instance.HasDedicatedPresentQueue();
+    std::scoped_lock lk{on_present_queue ? present_mutex : submit_mutex};
     const u64 signal_value = work_semaphore.NextTick();
 
 #if TRACY_GPU_ENABLED
@@ -1087,7 +1089,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         operation();
     }
     ImGui::Core::TextureManager::Submit();
-    auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
+    const vk::Queue queue =
+        on_present_queue ? instance.GetPresentQueue() : instance.GetGraphicsQueue();
+    auto submit_result = queue.submit(submit_info, info.fence);
     if (submit_result == vk::Result::eErrorDeviceLost) {
         Breadcrumbs::ReportDeviceLost("submit");
     }
