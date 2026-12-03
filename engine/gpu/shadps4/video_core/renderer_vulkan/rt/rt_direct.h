@@ -749,6 +749,7 @@ struct DirectTrack {
     bool mobile{};
     std::array<float, 3> first_world{};
     uint32_t frames{}; // frames the game drew it in
+    uint64_t held_until{}; // exclusive; a final light draw can outlast its flame particles
 };
 
 struct LightKeepView {
@@ -764,6 +765,44 @@ struct LightKeepView {
     bool cull_valid{};
 };
 
+enum class FlameMatch { None, Nearby, Held };
+
+inline FlameMatch MatchFlameParticles(const Light& light,
+                                      std::span<const std::array<float, 3>> particles) {
+    if (!FlameColour(light)) {
+        return FlameMatch::None;
+    }
+    const auto& p = light.position;
+    const bool near_camera = p[0] * p[0] + p[1] * p[1] + p[2] * p[2] <=
+                             HeldCameraDistance * HeldCameraDistance;
+    FlameMatch match = FlameMatch::None;
+    for (const auto& fx : particles) {
+        const float dx = fx[0] - light.world[0], dy = fx[1] - light.world[1], dz = fx[2] - light.world[2];
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (near_camera && d2 <= HeldFlameDistance * HeldFlameDistance) {
+            return FlameMatch::Held;
+        }
+        if (d2 <= 2.5f * 2.5f) {
+            match = FlameMatch::Nearby;
+            if (!near_camera) break;
+        }
+    }
+    return match;
+}
+
+// Use the game's unshifted source position. Emitter falloff can lift the rendered light.
+inline bool CarriedFlameAt(std::span<const DirectTrack> tracks, uint64_t frame,
+                           const std::array<float, 3>& world) {
+    return std::any_of(tracks.begin(), tracks.end(), [&](const DirectTrack& t) {
+        if (t.seen != frame || (!t.light.held && !(t.mobile && FlameColour(t.light)))) {
+            return false;
+        }
+        const float dx = world[0] - t.light.world[0], dy = world[1] - t.light.world[1],
+                    dz = world[2] - t.light.world[2];
+        return dx * dx + dy * dy + dz * dz <= HeldFlameDistance * HeldFlameDistance;
+    });
+}
+
 inline bool SphereInFrustum(const std::array<float, 3>& p, float r, float xs, float ys) {
     if (p[2] + r < 0.0f) {
         return false;
@@ -775,9 +814,17 @@ inline bool SphereInFrustum(const std::array<float, 3>& p, float r, float xs, fl
     return side(p[0], xs) && side(p[1], ys);
 }
 
+inline bool CarriedLightExpired(const DirectTrack& t, uint64_t frame, uint32_t keep) {
+    const uint64_t age = frame - t.seen;
+    return (t.light.held && age != 0) || (t.mobile && age > keep);
+}
+
 inline bool KeepOffscreenLight(const DirectTrack& t, uint64_t frame_no, uint32_t keep,
                                const LightKeepView& kv) {
     const uint64_t age = frame_no - t.seen;
+    if (CarriedLightExpired(t, frame_no, keep)) {
+        return false;
+    }
     if (age <= keep) {
         return true;
     }
@@ -787,7 +834,7 @@ inline bool KeepOffscreenLight(const DirectTrack& t, uint64_t frame_no, uint32_t
     // A real emitter (candle, lamp) does not switch off: the game also skips drawing it when its
     // small legacy sphere is still partly on screen (its own culling), but our extended reach can
     // still light what is visible, so it is kept whether or not its sphere is in the frustum.
-    if (t.light.emitter && !t.light.held && !t.mobile && t.frames >= DirectKeepMinFrames) {
+    if (t.light.emitter && t.frames >= DirectKeepMinFrames) {
         return true;
     }
     return !SphereInFrustum(Transform(kv.cull_valid ? kv.cull_view : kv.view, t.light.world),
@@ -875,6 +922,8 @@ inline uint32_t MergeDirectLights(const std::vector<Light>& frame, uint64_t fram
             ++duplicates;
             continue;
         }
+        constexpr uint64_t HeldParticleGrace = 4;
+        const uint64_t held_until = l.held ? frame_no + HeldParticleGrace + 1 : 0;
         if (best >= 0) {
             DirectTrack& bt = tracks.list[size_t(best)];
             const float mx = l.world[0] - bt.first_world[0];
@@ -882,7 +931,11 @@ inline uint32_t MergeDirectLights(const std::vector<Light>& frame, uint64_t fram
             const float mz = l.world[2] - bt.first_world[2];
             bt.mobile = bt.mobile || mx * mx + my * my + mz * mz >
                                          DirectStaticDistance * DirectStaticDistance;
-            tracks.list[size_t(best)].light = l;
+            bt.light = l;
+            if (l.held || !FlameColour(l)) {
+                bt.held_until = held_until;
+            }
+            bt.light.held = frame_no < bt.held_until;
             tracks.list[size_t(best)].seen = frame_no;
             tracks.list[size_t(best)].seen_view = kv.view;
             tracks.list[size_t(best)].seen_valid = kv.valid;
@@ -890,7 +943,8 @@ inline uint32_t MergeDirectLights(const std::vector<Light>& frame, uint64_t fram
             tracks.frame_keys.insert(key);
         } else {
             tracks.frame_keys.insert(key);
-            tracks.list.push_back({l, frame_no, tracks.next_id++, kv.view, kv.valid, false, l.world, 1});
+            tracks.list.push_back({l, frame_no, tracks.next_id++, kv.view, kv.valid, false,
+                                   l.world, 1, held_until});
         }
     }
     std::erase_if(tracks.list, [&](const DirectTrack& t) {
