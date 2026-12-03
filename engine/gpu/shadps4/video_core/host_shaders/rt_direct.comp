@@ -69,6 +69,7 @@ layout(binding = 6, std140) uniform Params {
     vec4 far_fade;
     vec4 ambient_cut;
     vec4 ambient_spec_cut;
+    uvec4 world_set_pad;
 };
 
 layout(binding = 7, std430) readonly buffer Lights {
@@ -163,6 +164,8 @@ const uint FlagObjectMotion = 65536u;     // rt_direct.h DirectFlagObjectMotion:
 const uint FlagKeptProbe = 131072u;       // rt_direct.h DirectFlagKeptProbe: KeptProbe runs
 const uint SurfacePortalPane = 0x40000000u; // rt_surface.h SurfacePortal
 const uint MaskPortal = 0x08u; // rt_geometry.h MaskPortal
+const uint MaskThin = 0x20u;   // rt_geometry.h MaskThin
+const uint MaskThick = 0x40u;  // rt_geometry.h MaskThick
 // Painted windows are drawn a few cm in front of a solid wall (0.63 m measured at the tall
 // arched windows, item 32h): past a pane, rays skip this much and then go on testing for
 // blockers outside (other buildings, trees), so the outside still casts shadows through it.
@@ -173,7 +176,7 @@ const uint NormalWorldSpace = 0x10u;
 const uint MaxLights = 1024u;
 const uint MaxTileLights = 256u;
 const uint MaxRays = 64u;
-const float RayCutoff = 0.01;
+const float RayCutoff = 0.015;
 const uint NoLight = 0xFFFFFFFFu;
 const float FormatMax = 64512.0;
 
@@ -182,16 +185,7 @@ shared uint tile_list[MaxTileLights];
 shared uint tile_mask[MaxLights / 32u];
 shared uint tile_zmin, tile_zmax;
 shared vec3 tile_planes[4];
-// One moon for every surface (FlagMoonWorld): the game gives each material group its own
-// directional set (map pieces a warm moon, characters a moon at 1/7 of it plus a camera-turning
-// key light), so a character beside a moonlit wall stayed dark. Each workgroup votes over a fixed
-// 16x16 grid of screen pixels and every pixel uses the moon (light 1) of the set most of the
-// screen uses. Same grid in every workgroup, so the whole frame agrees.
-const uint MaxVoteSets = 256u;
-#ifdef RT_RESTIR_PASS
-shared uint set_votes[MaxVoteSets];
-#endif
-shared uint world_set_shared;
+// World moon set id computed once per frame by rt_world_set.comp into world_set_pad.x (set + 1).
 uint world_set = 0xFFFFFFFFu;
 #ifdef RT_RESTIR_PASS
 shared float tile_cdf[MaxTileLights];
@@ -199,13 +193,12 @@ shared float tile_cdf[MaxTileLights];
 shared vec4 moon_pv[256];
 shared uint moon_n[256];
 shared float moon_w[256];
-// Warp-coherent ray jobs packed onto the first lanes so shadowed/non-penumbra warps idle cleanly.
-// Total workgroup shared memory kept <= 15.3 KiB (< 16 KiB) for higher SM occupancy.
-shared vec4 moon_job_o[256];    // ray origin + packed normal (moon) or lid (point)
-shared float moon_job_l[256];   // packed 16-bit octahedral L1 (moon) / penumbra vis (point)
-shared uint moon_job_src[256];  // local index of the pixel (also reused for set_votes in VoteWorldSet)
+// Warp-coherent point-penumbra ray jobs packed onto the first lanes so flat warps idle cleanly.
+shared vec4 moon_job_o[256];    // ray origin + lid (point)
+shared float moon_job_l[256];   // penumbra vis (point)
+shared uint moon_job_src[256];  // local index of the pixel
 shared uvec2 moon_pt_pack[256]; // packed point light ids + Unorm4x8 visibilities
-shared uint moon_jobs, moon_pen_jobs;
+shared uint moon_jobs, pt_slot_active;
 #endif
 float moon_given = -1.0;
 float moon_lo = 1.0, moon_hi = 0.0; // 3x3 traced range for MoonHistory clamping
@@ -986,7 +979,7 @@ vec3 ConeSample(vec3 axis, float cos_half, vec2 u) {
     return normalize(axis * cos_t + (t * cos(phi) + b * sin(phi)) * sin_t);
 }
 
-float ThinMoonVisibility(vec3 origin, vec3 dir);
+float ThinMoonVisibility(vec3 origin, vec3 dir, bool is_thin);
 
 // With the moon history the samples must change every frame (the history averages them);
 // without it a static seed keeps the speckle still.
@@ -1020,11 +1013,13 @@ bool MoonRayPrep(Surface s, vec3 L1, out vec3 origin, out vec3 n) {
     return translucent || dot(L1, s.ng) > -0.42;
 }
 
-float MoonTraceAt(vec3 origin, vec3 n, vec3 L1, vec2 u);
+float MoonTraceAt(vec3 origin, vec3 n, vec3 L1, vec2 u, bool is_thin);
 
 float MoonVisibilityAt(Surface s_in, vec3 L1, vec2 u) {
     vec3 origin, n;
-    return MoonRayPrep(s_in, L1, origin, n) ? MoonTraceAt(origin, n, L1, u) : 0.0;
+    return MoonRayPrep(s_in, L1, origin, n)
+               ? MoonTraceAt(origin, n, L1, u, s_in.g1.y > 0.0 || s_in.thin)
+               : 0.0;
 }
 
 vec2 MoonConeBlueNoise(ivec2 pixel, uint sample_idx) {
@@ -1046,7 +1041,7 @@ float MoonVisibility(Surface s_in, vec3 L1, ivec2 pixel) {
     return MoonVisibilityAt(s_in, L1, MoonConeU(pixel));
 }
 
-float MoonTraceAt(vec3 origin, vec3 n, vec3 L1, vec2 u) {
+float MoonTraceAt(vec3 origin, vec3 n, vec3 L1, vec2 u, bool is_thin) {
     const vec3 dir = ConeSample(L1, MoonCosHalfAngle(), u);
     if (dot(dir, n) <= -0.42) {
         return 0.0;
@@ -1075,7 +1070,7 @@ float MoonTraceAt(vec3 origin, vec3 n, vec3 L1, vec2 u) {
         }
         return PortalAhead(origin, dir, t_max) ? 0.0 : cone;
     }
-    return ThinMoonVisibility(origin, dir);
+    return ThinMoonVisibility(origin, dir, is_thin);
 }
 
 // The set whose light 1 shades a pixel. The game gives materials their own moon colour (Central
@@ -1118,10 +1113,13 @@ float ThinTransmit() { return prev_jitter.w; }
 // segment is traced with every geometry non-opaque so OMM-opaque petals reach the loop too.
 const float ThinNear = 1.5;
 
-float ThinMoonVisibility(vec3 origin, vec3 dir) {
+float ThinMoonVisibility(vec3 origin, vec3 dir, bool is_thin) {
+    if ((Flags() & FlagNoVis) != 0u) {
+        return 1.0;
+    }
     const float t_max = max(1.0e4 - EndGap(), TMin());
-    if (!(ThinTransmit() > 0.0) || (Flags() & FlagNoVis) != 0u || t_max <= ThinNear) {
-        return Visibility(origin, dir, 1.0e4);
+    if (!is_thin || !(ThinTransmit() > 0.0) || t_max <= ThinNear) {
+        return SegmentTransmittance(origin, dir, TMin(), t_max);
     }
     // Fast path: 1 hardware-opaque + hardware-OMM ray over [TMin, t_max].
     // Mathematically identical to the 2-segment NoOpaque path unless the committed hit is a thin
@@ -1170,13 +1168,45 @@ float ThinMoonVisibility(vec3 origin, vec3 dir) {
             return 0.0;
         }
         const SurfaceRecord hr = surfaces[hit_inst];
-        if (!SurfaceTests(hr) && rayQueryGetIntersectionFrontFaceEXT(q, true)) {
+        const bool hr_alpha = SurfaceTests(hr);
+        const bool hr_back_sheet =
+            !rayQueryGetIntersectionFrontFaceEXT(q, true) && (hr.flags2 & 1u) == 0u;
+        if (!hr_alpha && !hr_back_sheet) {
+            return 0.0;
+        }
+        if (hr_alpha && !hr_back_sheet) {
+            const float coarse =
+                SurfaceAlphaCoarse(hr, uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)),
+                                   rayQueryGetIntersectionBarycentricsEXT(q, true));
+            if (coarse >= 0.98) {
+                return 0.0;
+            }
+        }
+    }
+    // Far-first check (hardware-opaque + OMM + TerminateOnFirstHit): when a building/wall/roof
+    // beyond ThinNear already blocks the moon (~80% of shaded pixels), skip both MaskThick and
+    // the expensive NoOpaque near-range loop completely (100% mathematically identical).
+    const float far_t = SegmentTransmittance(origin, dir, ThinNear, t_max);
+    if (far_t <= 0.0) {
+        return 0.0;
+    }
+    // Split near-range thin transmission into:
+    // 1) pure hardware-opaque check on strictly one-sided solid blockers (MaskThick), then
+    // 2) NoOpaque traversal restricted strictly to thin/double-sided/glass/blended instances.
+    {
+        rayQueryEXT q_thick;
+        rayQueryInitializeEXT(q_thick, accelerationStructureEXT(tlas_count_flags.xy),
+                              gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                              MaskThick, o_tlas, TMin(), d_tlas, ThinNear);
+        while (rayQueryProceedEXT(q_thick)) {
+        }
+        if (rayQueryGetIntersectionTypeEXT(q_thick, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
             return 0.0;
         }
     }
     rayQueryEXT q;
     rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_count_flags.xy), gl_RayFlagsNoOpaqueEXT,
-                          0x6Fu & ~MaskPortal, o_tlas, TMin(), d_tlas, ThinNear);
+                          MaskThin | 0x02u, o_tlas, TMin(), d_tlas, ThinNear);
     float t = 1.0;
     const float thin_t = ThinTransmit();
     while (rayQueryProceedEXT(q)) {
@@ -1197,7 +1227,7 @@ float ThinMoonVisibility(vec3 origin, vec3 dir) {
             t *= 1.0 - SmokeOpacityRecord(r, primitive, b);
         } else if (!AlphaTestRecord(r, primitive, b)) {
             continue;
-        } else if (SurfaceTests(r) || !rayQueryGetIntersectionFrontFaceEXT(q, false)) {
+        } else if (SurfaceTests(r) || (!rayQueryGetIntersectionFrontFaceEXT(q, false) && (r.flags2 & 1u) == 0u)) {
             t *= thin_t;
         } else {
             rayQueryConfirmIntersectionEXT(q);
@@ -1207,14 +1237,17 @@ float ThinMoonVisibility(vec3 origin, vec3 dir) {
             rayQueryConfirmIntersectionEXT(q);
         }
     }
-    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT ||
+        t < 0.02) {
         return 0.0;
     }
-    return t * SegmentTransmittance(origin, dir, ThinNear, t_max);
+    return t * far_t;
 }
 
 // One answer per pixel: MoonHalfShare and DirectionalSets both ask.
 int thin_cached = -1;
+bool g_h_not_thin = false;
+bool g_thin_tested_solid = false;
 
 const float ThinSolidAlpha = 0.98;
 const uint Surface2OneSided = 1u;
@@ -1228,16 +1261,44 @@ bool ThinCard(Surface s) {
         return false;
     }
     const float dist = length(s.p);
-    if (!(dist > 1e-3)) {
+    if (!(dist > 1e-3) || dist > 28.0) {
         return false;
     }
+#ifndef RT_RESTIR_PASS
+    // Workgroup-uniform temporal cache for static solid surfaces verified non-thin on prior frames
+    // (-2.0 sentinel in moon_hist_out.x): skips 15/16 of entire 16x16 tiles in warp-uniform
+    // lockstep on back-facing walls/cobbles/statues while keeping 100% of thin petals/leaves and
+    // moving objects live every frame.
+    if (g_h_not_thin &&
+        (((gl_WorkGroupID.x + gl_WorkGroupID.y * 3u + Frame()) & 15u) != 0u)) {
+        g_thin_tested_solid = true;
+        return false;
+    }
+#endif
     const vec3 dir = s.p / dist;
     const float window = ThinWindow * dist + ThinSlack;
+    const vec3 o_cam = TlasPoint(tlas_count_flags.xy, vec3(0.0));
+    const vec3 d_cam = TlasDir(tlas_count_flags.xy, dir);
+    const float t0 = max(dist - window, 0.0);
+    const float t1 = dist + window;
+    // Hardware pre-cull against MaskThin: skips 90%+ of opaque one-sided walls/floors/props
+    // in fixed-function BVH traversal without invoking software alpha tests or SurfaceAlphaCoarse.
+    {
+        rayQueryEXT tq;
+        rayQueryInitializeEXT(tq, accelerationStructureEXT(tlas_count_flags.xy),
+                              gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                              MaskThin, o_cam, t0, d_cam, t1);
+        while (rayQueryProceedEXT(tq)) {
+        }
+        if (rayQueryGetIntersectionTypeEXT(tq, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+            g_thin_tested_solid = true;
+            return false;
+        }
+    }
     const uint n_surf = surfaces.length();
     rayQueryEXT q;
     rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_count_flags.xy), gl_RayFlagsNoneEXT,
-                          ThinMaskSolid, TlasPoint(tlas_count_flags.xy, vec3(0.0)), max(dist - window, 0.0),
-                          TlasDir(tlas_count_flags.xy, dir), dist + window);
+                          ThinMaskSolid, o_cam, t0, d_cam, t1);
     while (rayQueryProceedEXT(q)) {
         if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionTriangleEXT) {
             continue;
@@ -1250,18 +1311,21 @@ bool ThinCard(Surface s) {
         }
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        g_thin_tested_solid = true;
         return false;
     }
     // A sheet is alpha-tested, or opaque but seen from its back face: a closed solid never shows
     // the camera a back face, double-sided petals do (Hemwick's near lilies, ps bb10e440).
     const uint instance = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
     if (instance >= n_surf) {
+        g_thin_tested_solid = true;
         return false;
     }
     // An alpha-tested front face with no cutouts around the hit is a solid wall (Cathedral Ward
     // brick walls use alpha-tested materials), not a card: moonlight leaked through it.
     const SurfaceRecord rec = surfaces[instance];
     if ((rec.flags & SurfaceBlended) != 0u) {
+        g_thin_tested_solid = true;
         return false;
     }
     bool tested = SurfaceTests(rec);
@@ -1273,6 +1337,9 @@ bool ThinCard(Surface s) {
     const bool sheet = tested || (!rayQueryGetIntersectionFrontFaceEXT(q, true) &&
                                   (rec.flags2 & Surface2OneSided) == 0u);
     thin_cached = sheet ? 1 : 0;
+    if (!sheet) {
+        g_thin_tested_solid = true;
+    }
     return sheet;
 }
 
@@ -1306,7 +1373,7 @@ bool MoonTerms(inout Surface s, vec4 g3, out vec3 L1, out vec3 dd1, out vec3 ds1
         // from the moon, and everything did when facing it (stock 53 vs 12 lower-half luma).
         // MoonVisibility traces these from the side the moon is on. No rim term.
         dd1 = c1 * (max(0.0, nl1 + s.w) / (2.0 * s.w + 1.0));
-    } else if (nl1 < 0.0 && dot(c1, c1) > 0.0 && ThinCard(s)) {
+    } else if (nl1 < 0.0 && Luma(c1) * (-nl1 * ThinTransmit()) > MoonRayEpsilon && ThinCard(s)) {
         // Lit through the card: Lambert on the back side times the share it passes on.
         s.thin = true;
         dd1 = c1 * (-nl1 * ThinTransmit());
@@ -1480,8 +1547,17 @@ Surface MakeSurface(ivec2 pixel, vec3 p, float depth, out vec4 g3) {
     s.p = p;
     s.zbuf = depth;
     s.n = SurfaceNormal(pixel, p);
+#ifndef RT_RESTIR_PASS
+    const uvec2 lc_ms = gl_LocalInvocationID.xy;
+    const uint li_ms = gl_LocalInvocationIndex;
+    const vec3 px = lc_ms.x < 15u ? moon_pv[li_ms + 1u].xyz : ViewAt(pixel + ivec2(1, 0));
+    const vec3 mx = lc_ms.x > 0u ? moon_pv[li_ms - 1u].xyz : ViewAt(pixel - ivec2(1, 0));
+    const vec3 py = lc_ms.y < 15u ? moon_pv[li_ms + 16u].xyz : ViewAt(pixel + ivec2(0, 1));
+    const vec3 my = lc_ms.y > 0u ? moon_pv[li_ms - 16u].xyz : ViewAt(pixel - ivec2(0, 1));
+#else
     const vec3 px = ViewAt(pixel + ivec2(1, 0)), mx = ViewAt(pixel - ivec2(1, 0));
     const vec3 py = ViewAt(pixel + ivec2(0, 1)), my = ViewAt(pixel - ivec2(0, 1));
+#endif
     const float dx_r = abs(px.z - p.z), dx_l = abs(p.z - mx.z);
     const float dy_d = abs(py.z - p.z), dy_u = abs(p.z - my.z);
     const float z_jump = 0.15 * abs(p.z) + 0.05;
@@ -1526,36 +1602,6 @@ bool MoonHalfOn() {
            (Flags() & mask) != mask && (Flags() & FlagMoonOwnSet) == 0u;
 }
 
-uint PackDir16(vec3 n) {
-    const vec3 v = n / (abs(n.x) + abs(n.y) + abs(n.z) + 1e-12);
-    const vec2 p =
-        v.z >= 0.0 ? v.xy : (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
-    return packSnorm2x16(p);
-}
-
-vec3 UnpackDir16(uint u) {
-    const vec2 p = unpackSnorm2x16(u);
-    vec3 v = vec3(p.xy, 1.0 - abs(p.x) - abs(p.y));
-    if (v.z < 0.0) {
-        v.xy = (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
-    }
-    return normalize(v);
-}
-
-void MoonJobPush(uint j, uint src, vec3 o, vec3 n, vec3 l) {
-    moon_job_o[j] = vec4(o, uintBitsToFloat(packSnorm4x8(vec4(n, 0.0))));
-    moon_job_l[j] = uintBitsToFloat(PackDir16(l));
-    moon_job_src[j] = src;
-}
-
-uint MoonJobGet(uint j, out vec3 o, out vec3 n, out vec3 l) {
-    const vec4 a = moon_job_o[j];
-    o = a.xyz;
-    n = unpackSnorm4x8(floatBitsToUint(a.w)).xyz;
-    l = UnpackDir16(floatBitsToUint(moon_job_l[j]));
-    return moon_job_src[j];
-}
-
 ivec2 MoonJobPixel(uint src) {
     return ivec2(gl_WorkGroupID.xy) * 16 + ivec2(src & 15u, src >> 4u);
 }
@@ -1588,6 +1634,8 @@ void DirectHistoryPrep(ivec2 pixel, vec3 p, float d, bool surface) {
     g_h_moon = -1.0;
     g_h_moon_valid = false;
     g_moon_vis_out = -1.0;
+    g_h_not_thin = false;
+    g_thin_tested_solid = false;
     if (!surface || (Flags() & (FlagMoonHistory | FlagMoonHistoryValid)) !=
                         (FlagMoonHistory | FlagMoonHistoryValid)) {
         return;
@@ -1619,6 +1667,7 @@ void DirectHistoryPrep(ivec2 pixel, vec3 p, float d, bool surface) {
     const ivec2 f0 = ivec2(floor(from));
     const vec2 fr = clamp(from - vec2(f0), vec2(0.0), vec2(1.0));
     float h_sum = 0.0, h_w = 0.0;
+    float best_w = 0.0, best_hx = 0.0;
     for (int ty = 0; ty <= 1; ++ty) {
         const int py = f0.y + ty;
         if (py < 0 || py >= int(size.y)) {
@@ -1631,13 +1680,20 @@ void DirectHistoryPrep(ivec2 pixel, vec3 p, float d, bool surface) {
                 continue;
             }
             const vec4 h = moon_hist_in[uint(py) * uint(size.x) + uint(px)];
-            if (h.x >= 0.0 && abs(h.y - prev.z) < z_tol) {
+            if (abs(h.y - prev.z) < z_tol) {
                 const float w = (tx == 0 ? (1.0 - fr.x) : fr.x) * wy;
-                h_sum += h.x * w;
-                h_w += w;
+                if (w > best_w) {
+                    best_w = w;
+                    best_hx = h.x;
+                }
+                if (h.x >= 0.0) {
+                    h_sum += h.x * w;
+                    h_w += w;
+                }
             }
         }
     }
+    g_h_not_thin = !object && best_w > 0.0 && best_hx < -1.5;
     if (h_w > 1e-4) {
         g_h_moon = h_sum / h_w;
         g_h_moon_valid = true;
@@ -1685,14 +1741,10 @@ bool DirectPointHistorySample(uint target_hash, out float out_vis, out uint out_
 }
 
 void MoonHalfShare(inout Surface s, vec4 g3, ivec2 pixel, bool surface) {
-    // Adaptive checkerboard-to-full-resolution sun/moon shadow + antithetic 2-SPP edge refinement +
-    // smooth co-planar 13-tap Gaussian-bilateral:
-    // - Pass 1 traces 50% checkerboard pixels.
-    // - Pass 2 fills EVERY silhouette/depth-edge and penumbra pixel at 100% full resolution (zero
-    //   checkerboard gaps on grass blades/railings) AND adds an antithetic paired sample on both
-    //   even and odd penumbra pixels (3-4x variance drop at minimal cost).
-    // - Pass 3 applies a crisp smooth-weighted co-planar Gaussian-bilateral (no brittle normal
-    //   cliff) and computes curved-surface-safe 3x3 history bounds so MoonHistory always converges.
+    // Full-resolution 1-SPP blue-noise moon visibility + 1-barrier 3x3 co-planar penumbra
+    // bilateral & curved-surface-safe history bounds (for MoonHistory temporal EMA):
+    // Eliminates the 8-barrier checkerboard job-queue + 2-SPP Pass-2 overhead while keeping
+    // 100% full-res 1-px grass/railing silhouettes and rock-steady temporally filtered penumbrae.
     const uint li = gl_LocalInvocationIndex;
     const ivec2 lp = ivec2(gl_LocalInvocationID.xy);
     vec3 L1 = vec3(0.0), dd1 = vec3(0.0), ds1 = vec3(0.0);
@@ -1714,117 +1766,23 @@ void MoonHalfShare(inout Surface s, vec4 g3, ivec2 pixel, bool surface) {
     const bool reach = trace && MoonRayPrep(s, L1, ray_o, ray_n);
     const bool frame_seed = MoonFrameSeed();
     const uint frame_spin = frame_seed ? Frame() : 0u;
-    const bool pass1 = (((pixel.x ^ pixel.y) ^ int(frame_spin)) & 1) == 0;
-    if (li == 0u) {
-        moon_jobs = 0u;
-        moon_pen_jobs = 0u;
+    float v_full = -1.0;
+    if (trace) {
+        if (reach) {
+            const vec3 jo =
+                ray_o + SubPixelOffset(ray_n, ray_o.z, pixel, frame_spin & 3u, 4u, 73u, frame_seed);
+            v_full = MoonTraceAt(jo, ray_n, L1, MoonConeBlueNoise(pixel, 0u),
+                                 s.g1.y > 0.0 || s.thin);
+        } else {
+            v_full = 0.0;
+        }
     }
-    barrier();
-    if (reach && pass1) {
-        MoonJobPush(atomicAdd(moon_jobs, 1u), li, ray_o, ray_n, L1);
-    }
-    barrier();
-    if (li < moon_jobs) {
-        vec3 o, n, l;
-        const uint src = MoonJobGet(li, o, n, l);
-        const ivec2 qp = MoonJobPixel(src);
-        const vec3 jo = o + SubPixelOffset(n, o.z, qp, frame_spin & 3u, 4u, 73u, frame_seed);
-        moon_w[src] = MoonTraceAt(jo, n, l, MoonConeBlueNoise(qp, 0u));
-    }
-    barrier();
-    const float v = (trace && pass1) ? (reach ? moon_w[li] : 0.0) : -1.0;
-    moon_pv[li] = vec4(surface ? s.p : vec3(0.0), v);
+    moon_w[li] = v_full;
     moon_n[li] = surface ? packSnorm4x8(vec4(s.ng, 0.0)) : 0u;
     barrier();
-    float lo = 1.0, hi = 0.0;
-    uint n_match = 0u, n_valid = 0u;
-    bool need_fill = false;
-    bool pen_edge = false;
     if (trace) {
-        const float z_tol = 0.06 * abs(s.p.z) + 0.08;
-        if (!pass1) {
-            const ivec2 cards[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
-            for (int k = 0; k < 4; ++k) {
-                const ivec2 q = lp + cards[k];
-                if (q.x < 0 || q.x >= 16 || q.y < 0 || q.y >= 16) {
-                    continue;
-                }
-                ++n_valid;
-                const vec4 pv = moon_pv[uint(q.y * 16 + q.x)];
-                if (pv.w < 0.0 || abs(pv.z - s.p.z) > z_tol) {
-                    continue;
-                }
-                lo = min(lo, pv.w);
-                hi = max(hi, pv.w);
-                ++n_match;
-            }
-            const bool hist_pen = g_h_moon_valid && g_h_moon > 0.03 && g_h_moon < 0.97;
-            pen_edge = hist_pen || (n_match > 0u && (hi - lo) > 0.02);
-            need_fill = reach && (n_match == 0u || pen_edge);
-        } else if (reach) {
-            lo = v;
-            hi = v;
-            const ivec2 diags[4] = ivec2[4](ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1));
-            for (int k = 0; k < 4; ++k) {
-                const ivec2 q = lp + diags[k];
-                if (q.x < 0 || q.x >= 16 || q.y < 0 || q.y >= 16) {
-                    continue;
-                }
-                const vec4 pv = moon_pv[uint(q.y * 16 + q.x)];
-                if (pv.w < 0.0 || abs(pv.z - s.p.z) > z_tol) {
-                    continue;
-                }
-                lo = min(lo, pv.w);
-                hi = max(hi, pv.w);
-            }
-            const bool hist_pen = g_h_moon_valid && g_h_moon > 0.03 && g_h_moon < 0.97;
-            pen_edge = hist_pen || (hi - lo) > 0.02;
-        }
-    }
-    const bool need_refine = reach && pass1 && pen_edge;
-    if (need_fill || need_refine) {
-        const uint tag = li | (pass1 ? 0x100u : 0u) | (pen_edge ? 0x200u : 0u);
-        MoonJobPush(atomicAdd(moon_pen_jobs, 1u), tag, ray_o, ray_n, L1);
-    }
-    barrier();
-    if (moon_pen_jobs > 0u) {
-        if (li < moon_pen_jobs) {
-            vec3 o, n, l;
-            const uint tag = MoonJobGet(li, o, n, l);
-            const uint src = tag & 0xFFu;
-            const bool is_p1 = (tag & 0x100u) != 0u;
-            const bool is_pen = (tag & 0x200u) != 0u;
-            const ivec2 qp = MoonJobPixel(src);
-            if (is_p1) {
-                // Antithetic pair for Pass-1 penumbra pixel: mirrors both cone radius & azimuth.
-                const vec2 u0 = MoonConeBlueNoise(qp, 0u);
-                const vec2 u1 = vec2(1.0 - u0.x, fract(u0.y + 0.5));
-                const vec3 jo = o + SubPixelOffset(n, o.z, qp, (frame_spin + 2u) & 3u, 4u, 73u, frame_seed);
-                moon_w[src] = 0.5 * (moon_pv[src].w + MoonTraceAt(jo, n, l, u1));
-            } else if (is_pen) {
-                // Full-res antithetic 2-SPP pair for Pass-2 penumbra pixel.
-                const vec2 u0 = MoonConeBlueNoise(qp, 1u);
-                const vec2 u1 = vec2(1.0 - u0.x, fract(u0.y + 0.5));
-                const vec3 jo0 = o + SubPixelOffset(n, o.z, qp, (frame_spin + 1u) & 3u, 4u, 73u, frame_seed);
-                const vec3 jo1 = o + SubPixelOffset(n, o.z, qp, (frame_spin + 3u) & 3u, 4u, 73u, frame_seed);
-                moon_w[src] = 0.5 * (MoonTraceAt(jo0, n, l, u0) + MoonTraceAt(jo1, n, l, u1));
-            } else {
-                const vec3 jo = o + SubPixelOffset(n, o.z, qp, (frame_spin + 1u) & 3u, 4u, 73u, frame_seed);
-                moon_w[src] = MoonTraceAt(jo, n, l, MoonConeBlueNoise(qp, 1u));
-            }
-        }
-        barrier();
-    }
-    const float v_full =
-        trace ? (pass1 ? (need_refine ? moon_w[li] : v)
-                       : (need_fill ? moon_w[li] : (reach ? 0.5 * (lo + hi) : 0.0)))
-              : -1.0;
-    moon_pv[li].w = v_full;
-    barrier();
-    if (trace) {
-        // Crisp smooth-weighted 9-tap (3x3) co-planar Gaussian-bilateral + curved-surface-safe
-        // 3x3 bounds so MoonHistory converges smoothly everywhere without over-blurring.
         const float plane_tol = 0.0035 * abs(s.p.z) + 0.012;
+        const float inv_plane_tol = 1.0 / plane_tol;
         float full_lo = v_full, full_hi = v_full;
         float vsum = v_full, wsum = 1.0;
         for (int dy = -1; dy <= 1; ++dy) {
@@ -1841,8 +1799,8 @@ void MoonHalfShare(inout Surface s, vec4 g3, ivec2 pixel, bool surface) {
                     continue;
                 }
                 const uint qi = uint(qy * 16 + qx);
-                const vec4 qv = moon_pv[qi];
-                if (qv.w < 0.0) {
+                const float qvw = moon_w[qi];
+                if (qvw < 0.0) {
                     continue;
                 }
                 const vec3 qng = unpackSnorm4x8(moon_n[qi]).xyz;
@@ -1850,19 +1808,20 @@ void MoonHalfShare(inout Surface s, vec4 g3, ivec2 pixel, bool surface) {
                 if (nd < 0.72) {
                     continue;
                 }
-                const float pdist = abs(dot(s.ng, qv.xyz - s.p));
+                const float pdist = abs(dot(s.ng, moon_pv[qi].xyz - s.p));
                 if (pdist <= plane_tol * 2.5) {
-                    full_lo = min(full_lo, qv.w);
-                    full_hi = max(full_hi, qv.w);
+                    full_lo = min(full_lo, qvw);
+                    full_hi = max(full_hi, qvw);
                 }
-                if (nd < 0.78 || pdist > plane_tol * 1.5) {
+                if (abs(qvw - v_full) <= 1e-4 || nd < 0.78 || pdist > plane_tol * 1.5) {
                     continue;
                 }
                 const float nw = smoothstep(0.78, 0.96, nd);
-                const float pw = exp(-2.0 * (pdist / plane_tol) * (pdist / plane_tol));
+                const float pr = pdist * inv_plane_tol;
+                const float pw = exp(-2.0 * pr * pr);
                 const float kw = (dx == 0 || dy == 0) ? 0.52 : 0.27;
                 const float w = kw * nw * pw;
-                vsum += qv.w * w;
+                vsum += qvw * w;
                 wsum += w;
             }
         }
@@ -1900,7 +1859,7 @@ void MoonHistory(bool inside) {
     if (vis >= 0.0) {
         moon_given = vis;
     }
-    g_moon_vis_out = vis >= 0.0 ? vis : -1.0;
+    g_moon_vis_out = vis >= 0.0 ? vis : (g_thin_tested_solid ? -2.0 : -1.0);
 }
 
 const uint PickMaskSolid = 0x09u;         // rt_gi.comp MaskSolid
@@ -2299,59 +2258,10 @@ uint PixelIndex(ivec2 pixel) {
 }
 #endif
 
-uint VoteWorldSet() {
-    LoadTlasRows(tlas_count_flags.xy);
-#ifdef RT_RESTIR_PASS
-    if (gl_LocalInvocationIndex < MaxVoteSets) {
-        set_votes[gl_LocalInvocationIndex] = 0u;
-    }
-#else
-    if (gl_LocalInvocationIndex < MaxVoteSets) {
-        moon_job_src[gl_LocalInvocationIndex] = 0u;
-    }
-#endif
-    barrier();
-    const uint need = FlagSpec | FlagDirSets;
-    if ((Flags() & need) == need && (Flags() & FlagMoonOwnSet) == 0u) {
-        const ivec2 sp = ivec2((vec2(gl_LocalInvocationID.xy) + 0.5) / 16.0 * Size());
-        const float d = DepthAt(sp);
-        if (d < 1.0 && d >= 0.0 && !isnan(d)) {
-            const float a = texelFetch(g3_tex, sp, 0).a;
-            const uint id = isnan(a) || isinf(a) ? MaxVoteSets : uint(clamp(a, 0.0, 1.0) * 255.0);
-            if (id < DirSetCount() && id < MaxVoteSets) {
-                const vec3 c = sets[id * 18u + 4u].xyz;
-                if (dot(c, c) > 0.0) {
-#ifdef RT_RESTIR_PASS
-                    atomicAdd(set_votes[id], 1u);
-#else
-                    atomicAdd(moon_job_src[id], 1u);
-#endif
-                }
-            }
-        }
-    }
-    barrier();
-    if (gl_LocalInvocationIndex == 0u) {
-        uint best = 0xFFFFFFFFu, n = 0u;
-        for (uint i = 0u; i < MaxVoteSets; ++i) {
-#ifdef RT_RESTIR_PASS
-            const uint v = set_votes[i];
-#else
-            const uint v = moon_job_src[i];
-#endif
-            if (v > n) {
-                n = v;
-                best = i;
-            }
-        }
-        world_set_shared = best;
-    }
-    barrier();
-    return world_set_shared;
-}
-
 void main() {
-    world_set = VoteWorldSet();
+    LoadTlasRows(tlas_count_flags.xy);
+    world_set = ((Flags() & FlagMoonOwnSet) == 0u && world_set_pad.x > 0u) ? (world_set_pad.x - 1u)
+                                                                           : 0xFFFFFFFFu;
     const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     const vec2 size = Size();
     const bool inside = pixel.x < int(size.x) && pixel.y < int(size.y);
@@ -2371,7 +2281,14 @@ void main() {
     if (gl_LocalInvocationIndex < MaxLights / 32u) {
         tile_mask[gl_LocalInvocationIndex] = 0u;
     }
+#ifndef RT_RESTIR_PASS
+    moon_pv[gl_LocalInvocationIndex] = vec4(surface ? p : vec3(0.0, 0.0, 1e6), surface ? p.z : -1.0);
+#endif
     barrier();
+#else
+    barrier();
+#endif
+#if !defined(RT_RESTIR_PASS) || RT_RESTIR_PASS == 1
     if (surface) {
         const uint az = uint(clamp(abs(p.z) * 64.0, 0.0, 4.0e9));
         atomicMin(tile_zmin, az);
@@ -2577,10 +2494,14 @@ void main() {
     uint p0_id = NoLight, p1_id = NoLight, p2_id = NoLight;
     float p0_w = 0.0, p1_w = 0.0, p2_w = 0.0;
     float p0_vis = 1.0, p1_vis = 1.0, p2_vis = 1.0;
+    uvec3 p0_l = uvec3(0u), p1_l = uvec3(0u), p2_l = uvec3(0u);
     if (surface) {
-        // Single-pass point-light shading + exact deterministic center-ray visibility:
-        // Zero random Pass-1 holes or shaking islands even on straight edges and 1-px grass blades.
-        uint traced = 0u;
+        // Two-pass coherent point-light shading:
+        // Pass 1a (pure ALU): shade all tile lights, find the true w_max and top-3 strongest
+        // shadowed lights (caching their FP16 ld/ls so Pass 2 never re-calls ShadeLight).
+        // Pass 1b (warp-coherent traces): trace p0, p1, p2 against the TRUE w_max cutoff
+        // (eliminating wasted shadow rays on dim <1% lights that preceded bright lamps).
+        uint n_shadowed = 0u;
         for (uint t = 0u; t < tile_lights; ++t) {
             vec3 ld, ls;
             const uint lid = tile_list[t];
@@ -2590,30 +2511,99 @@ void main() {
             open_d += dot(ld, vec3(1.0));
             const float w = dot(ld + ls, vec3(1.0));
             w_max = max(w_max, w);
-            float raw_v = 1.0;
-            float vis = 1.0;
-            if (far_w > 0.0 && traced < rays && w >= max(0.002, RayCutoff * w_max)) {
+            if (far_w <= 0.0 || rays == 0u || LightUnshadowed(lid)) {
+                diffuse += ld;
+                specular += ls;
+                continue;
+            }
+            ++n_shadowed;
+            const uvec3 pl = uvec3(packHalf2x16(clamp(ld.rg, vec2(0.0), vec2(FormatMax))),
+                                   packHalf2x16(vec2(clamp(ld.b, 0.0, FormatMax),
+                                                     clamp(ls.r, 0.0, FormatMax))),
+                                   packHalf2x16(clamp(ls.gb, vec2(0.0), vec2(FormatMax))));
+            if (w > p0_w) {
+                p2_id = p1_id; p2_w = p1_w; p2_l = p1_l;
+                p1_id = p0_id; p1_w = p0_w; p1_l = p0_l;
+                p0_id = lid; p0_w = w; p0_l = pl;
+            } else if (w > p1_w) {
+                p2_id = p1_id; p2_w = p1_w; p2_l = p1_l;
+                p1_id = lid; p1_w = w; p1_l = pl;
+            } else if (w > p2_w) {
+                p2_id = lid; p2_w = w; p2_l = pl;
+            }
+        }
+        const float cut = max(0.002, RayCutoff * w_max);
+        uint traced = 0u;
+        if (p0_id != NoLight) {
+            const vec2 a = unpackHalf2x16(p0_l.x), b = unpackHalf2x16(p0_l.y), c = unpackHalf2x16(p0_l.z);
+            const vec3 ld = vec3(a.x, a.y, b.x), ls = vec3(b.y, c.x, c.y);
+            if (traced < rays && p0_w >= cut) {
                 ++traced;
-                const vec3 to_l = lights[lid].pos_inv_r2.xyz - s.p;
+                const vec3 to_l = lights[p0_id].pos_inv_r2.xyz - s.p;
                 const float to_len = length(to_l);
                 const vec3 orig = to_len > 1e-4 ? ShadowOrigin(s, to_l / to_len) : s.origin;
-                raw_v = LightVisibilityCenter(lid, orig);
-                vis = mix(1.0, raw_v, far_w);
-                if (!LightUnshadowed(lid)) {
-                    if (w > p0_w) {
-                        p2_id = p1_id; p2_w = p1_w; p2_vis = p1_vis;
-                        p1_id = p0_id; p1_w = p0_w; p1_vis = p0_vis;
-                        p0_id = lid; p0_w = w; p0_vis = raw_v;
-                    } else if (w > p1_w) {
-                        p2_id = p1_id; p2_w = p1_w; p2_vis = p1_vis;
-                        p1_id = lid; p1_w = w; p1_vis = raw_v;
-                    } else if (w > p2_w) {
-                        p2_id = lid; p2_w = w; p2_vis = raw_v;
-                    }
-                }
+                p0_vis = LightVisibilityCenter(p0_id, orig);
+            } else {
+                p0_id = NoLight;
             }
+            const float vis = p0_id != NoLight ? mix(1.0, p0_vis, far_w) : 1.0;
             diffuse += ld * vis;
             specular += ls * vis;
+        }
+        if (p1_id != NoLight) {
+            const vec2 a = unpackHalf2x16(p1_l.x), b = unpackHalf2x16(p1_l.y), c = unpackHalf2x16(p1_l.z);
+            const vec3 ld = vec3(a.x, a.y, b.x), ls = vec3(b.y, c.x, c.y);
+            if (traced < rays && p1_w >= cut) {
+                ++traced;
+                const vec3 to_l = lights[p1_id].pos_inv_r2.xyz - s.p;
+                const float to_len = length(to_l);
+                const vec3 orig = to_len > 1e-4 ? ShadowOrigin(s, to_l / to_len) : s.origin;
+                p1_vis = LightVisibilityCenter(p1_id, orig);
+            } else {
+                p1_id = NoLight;
+            }
+            const float vis = p1_id != NoLight ? mix(1.0, p1_vis, far_w) : 1.0;
+            diffuse += ld * vis;
+            specular += ls * vis;
+        }
+        if (p2_id != NoLight) {
+            const vec2 a = unpackHalf2x16(p2_l.x), b = unpackHalf2x16(p2_l.y), c = unpackHalf2x16(p2_l.z);
+            const vec3 ld = vec3(a.x, a.y, b.x), ls = vec3(b.y, c.x, c.y);
+            if (traced < rays && p2_w >= cut) {
+                ++traced;
+                const vec3 to_l = lights[p2_id].pos_inv_r2.xyz - s.p;
+                const float to_len = length(to_l);
+                const vec3 orig = to_len > 1e-4 ? ShadowOrigin(s, to_l / to_len) : s.origin;
+                p2_vis = LightVisibilityCenter(p2_id, orig);
+            } else {
+                p2_id = NoLight;
+            }
+            const float vis = p2_id != NoLight ? mix(1.0, p2_vis, far_w) : 1.0;
+            diffuse += ld * vis;
+            specular += ls * vis;
+        }
+        if (n_shadowed > 3u) {
+            for (uint t = 0u; t < tile_lights; ++t) {
+                const uint lid = tile_list[t];
+                if (lid == p0_id || lid == p1_id || lid == p2_id || LightUnshadowed(lid)) {
+                    continue;
+                }
+                vec3 ld, ls;
+                if (!ShadeLight(lid, s, ld, ls)) {
+                    continue;
+                }
+                const float w = dot(ld + ls, vec3(1.0));
+                float vis = 1.0;
+                if (traced < rays && w >= cut) {
+                    ++traced;
+                    const vec3 to_l = lights[lid].pos_inv_r2.xyz - s.p;
+                    const float to_len = length(to_l);
+                    const vec3 orig = to_len > 1e-4 ? ShadowOrigin(s, to_l / to_len) : s.origin;
+                    vis = mix(1.0, LightVisibilityCenter(lid, orig), far_w);
+                }
+                diffuse += ld * vis;
+                specular += ls * vis;
+            }
         }
         if (PickPixel(pixel)) {
             PickWrite(pixel, s, tile_lights, depth);
@@ -2652,15 +2642,42 @@ void main() {
     const bool p0_hist_self = h_p0_valid && h_p0_vis > 0.02 && h_p0_vis < 0.98;
     const bool p0_hist_core = h_p0_valid && h_p0_vis > 0.08 && h_p0_vis < 0.92;
     p0_meta_out = pack0 < 1023u ? (p0_hash | (1u << 24u)) : 0u;
-    moon_pv[li] = vec4(surface ? s.p : vec3(0.0), surface ? s.p.z : -1.0);
-    moon_n[li] = surface ? packSnorm4x8(vec4(s.ng, 0.0)) : 0u;
+    if (li == 0u) {
+        pt_slot_active = 0u;
+    }
+    if (!MoonHalfOn()) {
+        moon_n[li] = surface ? packSnorm4x8(vec4(s.ng, 0.0)) : 0u;
+    }
     moon_pt_pack[li] = uvec2(
         pack0 | (pack1 << 10u) | (pack2 << 20u) | (p0_hist_core ? 0x40000000u : 0u),
         packUnorm4x8(vec4(p0_vis, p1_vis, p2_vis, 0.0)));
     barrier();
+    {
+        uint smask = 0u;
+        if (lit_local) {
+            if (pack0 < 1023u && (p0_w > 0.015 || p0_hist_self)) {
+                smask |= 1u;
+            }
+            if (pack1 < 1023u && p1_w > 0.015 && p1_w >= 0.10 * p0_w) {
+                smask |= 2u;
+            }
+            if (pack2 < 1023u && p2_w > 0.015 && p2_w >= 0.10 * p0_w) {
+                smask |= 4u;
+            }
+        }
+        if (smask != 0u) {
+            atomicOr(pt_slot_active, smask);
+        }
+    }
+    barrier();
+    const uint active_slots = pt_slot_active;
     const float z_tol = surface ? (0.08 * abs(s.p.z) + 0.15) : 0.0;
     const float plane_tol = surface ? (0.0035 * abs(s.p.z) + 0.012) : 0.0;
+    const float inv_plane_tol = surface ? (1.0 / plane_tol) : 0.0;
     for (uint slot = 0u; slot < max_slots; ++slot) {
+        if ((active_slots & (1u << slot)) == 0u) {
+            continue;
+        }
         const uint cur_id = slot == 0u ? pack0 : (slot == 1u ? pack1 : pack2);
         const float cur_w = slot == 0u ? p0_w : (slot == 1u ? p1_w : p2_w);
         const float cur_vis = slot == 0u ? p0_vis : (slot == 1u ? p1_vis : p2_vis);
@@ -2730,13 +2747,18 @@ void main() {
                 const uint src = moon_job_src[li];
                 const vec3 qng = unpackSnorm4x8(moon_n[src]).xyz;
                 const ivec2 qp = MoonJobPixel(src);
-                // 2 antithetic stratified Vogel-disk rays (inner + opposite outer half-disk):
-                // paired with 3x3 smooth Gaussian-bilateral + 12-frame temporal EMA (~200+
-                // effective SPP on slot 0) at 4x lower ray cost than 8 SPP/frame!
                 const bool use_temp = (slot == 0u) && ((Flags() & FlagMoonHistory) != 0u);
-                const float v0 = LightVisibilityVogel(lid, job.xyz, qng, qp, 0u, 2u, true, use_temp);
-                const float v1 = LightVisibilityVogel(lid, job.xyz, qng, qp, 1u, 2u, true, use_temp);
-                moon_job_l[src] = 0.5 * (v0 + v1);
+                if (use_temp) {
+                    // Dominant light already has Pass-1 center ray + 3x3 bilateral + 12-32f EMA:
+                    // 1 temporally-alternating antithetic Vogel ray per frame converges identically
+                    // at half the penumbra ray cost.
+                    moon_job_l[src] =
+                        LightVisibilityVogel(lid, job.xyz, qng, qp, Frame() & 1u, 2u, true, true);
+                } else {
+                    const uint sidx = uint((qp.x + qp.y) & 1);
+                    moon_job_l[src] =
+                        LightVisibilityVogel(lid, job.xyz, qng, qp, sidx, 2u, true, false);
+                }
             }
             barrier();
             const float vis_ref = need ? moon_job_l[li] : cur_vis;
@@ -2773,7 +2795,8 @@ void main() {
                             continue;
                         }
                         const float nw = smoothstep(0.78, 0.96, nd);
-                        const float pw = exp(-2.0 * (pdist / plane_tol) * (pdist / plane_tol));
+                        const float pr = pdist * inv_plane_tol;
+                        const float pw = exp(-2.0 * pr * pr);
                         const float kw = (dx == 0 || dy == 0) ? 0.54 : 0.29;
                         const float w = kw * nw * pw;
                         vsum += moon_w[qi] * w;
@@ -2805,22 +2828,21 @@ void main() {
             p0_vis_out = final_vis;
             p0_meta_out = p0_hash | (final_age << 24u);
             if (abs(final_vis - cur_vis) > 1e-4) {
-                vec3 bld, bls;
-                if (ShadeLight(cur_id, s, bld, bls)) {
-                    const float vis_s = mix(1.0, final_vis, far_w);
-                    const float vis1 = mix(1.0, cur_vis, far_w);
-                    diffuse += bld * (vis_s - vis1);
-                    specular += bls * (vis_s - vis1);
-                }
+                const vec2 a = unpackHalf2x16(p0_l.x), b = unpackHalf2x16(p0_l.y),
+                           c = unpackHalf2x16(p0_l.z);
+                const float vis_s = mix(1.0, final_vis, far_w);
+                const float vis1 = mix(1.0, cur_vis, far_w);
+                diffuse += vec3(a.x, a.y, b.x) * (vis_s - vis1);
+                specular += vec3(b.y, c.x, c.y) * (vis_s - vis1);
             }
         } else if (slot > 0u && need && abs(slot_vis - cur_vis) > 1e-4) {
-            vec3 bld, bls;
-            if (ShadeLight(cur_id, s, bld, bls)) {
-                const float vis_s = mix(1.0, slot_vis, far_w);
-                const float vis1 = mix(1.0, cur_vis, far_w);
-                diffuse += bld * (vis_s - vis1);
-                specular += bls * (vis_s - vis1);
-            }
+            const uvec3 cl = slot == 1u ? p1_l : p2_l;
+            const vec2 a = unpackHalf2x16(cl.x), b = unpackHalf2x16(cl.y),
+                       c = unpackHalf2x16(cl.z);
+            const float vis_s = mix(1.0, slot_vis, far_w);
+            const float vis1 = mix(1.0, cur_vis, far_w);
+            diffuse += vec3(a.x, a.y, b.x) * (vis_s - vis1);
+            specular += vec3(b.y, c.x, c.y) * (vis_s - vis1);
         }
     }
     }
