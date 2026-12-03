@@ -228,6 +228,7 @@ add_host_shader(rt_gi.comp rt_restir_gi_resolve_comp RT_RESTIR_GI=1 RT_RESTIR_RE
 add_host_shader_stage(rt_gi.comp rt_restir_gi_init_rgen rgen RT_RESTIR_GI=1 RT_RESTIR_INIT=1 RT_GI_RGEN=1)
 add_host_shader_stage(rt_gi.comp rt_restir_gi_init_ser_rgen rgen RT_RESTIR_GI=1 RT_RESTIR_INIT=1 RT_GI_RGEN=1 RT_GI_SER=1)
 add_host_shader_stage(rt_gi.comp rt_restir_gi_init_ser_fast_rgen rgen RT_RESTIR_GI=1 RT_RESTIR_INIT=1 RT_GI_RGEN=1 RT_GI_SER=1 RT_GI_FAST=1)
+add_host_shader_stage(rt_gi.comp rt_restir_gi_init_ser_fast_sharc_rgen rgen RT_RESTIR_GI=1 RT_RESTIR_INIT=1 RT_GI_RGEN=1 RT_GI_SER=1 RT_GI_FAST=1 RT_GI_SHARC=1)
 add_host_shader_stage(rt_gi.comp rt_gi_ahit rahit RT_GI_AHIT=1)
 add_host_shader_stage(rt_gi.comp rt_gi_ser_fast_ahit rahit RT_GI_AHIT=1 RT_GI_FAST=1)
 add_host_shader_stage(rt_gi.comp rt_gi_chit rchit RT_GI_CHIT=1)
