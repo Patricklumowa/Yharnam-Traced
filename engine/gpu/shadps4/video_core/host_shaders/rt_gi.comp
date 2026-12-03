@@ -255,6 +255,7 @@ const float PortalWall = 1.5;
 // can land here, so the glass confirm ray must see them.
 const uint MaskKept = 0x04u;
 const uint MaskWater = 0x10u;
+const uint MaskThin = 0x20u;
 const float FlameRadius = 0.07;
 const float FlameHeight = 2.2;
 const float FlameLift = 0.6;
@@ -292,6 +293,7 @@ const uint BounceFlagLights = 8u;
 const uint BounceFlagDirSets = 16u;
 const uint BounceFlagPortals = 64u; // rt_gi.h BounceFlagPortals
 const uint BounceFlagWater = 128u;
+const uint BounceFlagWaterSheets = 256u;
 const uint SurfacePortalPane = 0x40000000u; // rt_surface.h SurfacePortal
 const uint SurfaceWater = 0x80000000u;
 const float WaterGiF0 = 0.5;
@@ -396,6 +398,30 @@ Surface EmptySurface() {
     s.valid = false;
     return s;
 }
+
+#if !defined(RT_GI_FAST) || defined(RT_GI_SHARC)
+// Geometric triangle face normal for pre-HitSurface SHaRC lookup (1 uint load, zero textures).
+vec3 HitFaceNormal(uint instance, uint primitive, mat3 rotation, vec3 dir) {
+    vec3 fn = -dir;
+    if (instance < surfaces.length()) {
+        const SurfaceRecord r = surfaces[instance];
+        const uint base = r.uv_base + primitive * TriangleWords;
+        if ((r.flags & SurfaceHasNormal) != 0u && base + 3u < uv_pool.length()) {
+            const vec3 local_n = unpackSnorm4x8(uv_pool[base + 3u]).xyz;
+            if (dot(local_n, local_n) > 0.5) {
+                const vec3 n = rotation * local_n;
+                if (dot(n, n) > 0.0) {
+                    fn = normalize(n);
+                    if (dot(fn, dir) > 0.0) {
+                        fn = -fn;
+                    }
+                }
+            }
+        }
+    }
+    return fn;
+}
+#endif
 
 Surface HitSurface(uint instance, uint primitive, vec2 barycentrics, mat3 rotation) {
     Surface s = EmptySurface();
@@ -834,6 +860,9 @@ float WaterSpan(vec3 origin, vec3 dir, float t_hit, uint hit_id) {
     }
     if (t_hit >= 0.0 && hit_id < surfaces.length() && (surfaces[hit_id].flags & SurfaceWater) != 0u) {
         return t_hit;
+    }
+    if ((BounceFlags() & BounceFlagWaterSheets) == 0u) {
+        return -1.0;
     }
     rayQueryEXT q;
     rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_frame_flags.xy), gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
@@ -1649,7 +1678,7 @@ vec3 FibonacciDir(uint i, uint n) {
 float VisSkyTransmittance(vec3 origin, vec3 dir) {
     rayQueryEXT q;
     rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_frame_flags.xy),
-                          gl_RayFlagsTerminateOnFirstHitEXT, 0x6Fu & ~MaskSolid, TlasPoint(tlas_frame_flags.xy, origin), 0.0, TlasDir(tlas_frame_flags.xy, dir),
+                          gl_RayFlagsTerminateOnFirstHitEXT, 0x0Eu, TlasPoint(tlas_frame_flags.xy, origin), 0.0, TlasDir(tlas_frame_flags.xy, dir),
                           1e6);
     float t = 1.0;
     const uint n_surf = surfaces.length();
@@ -3381,7 +3410,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer SharcGrid {
     uint words[];
 };
 const uint SharcNone = 0xFFFFFFFFu;
-const uint SharcSlotMask = (1u << 20u) - 1u;
+const uint SharcSlotMask = (1u << 19u) - 1u;
 const uint SharcEntryWords = 8u;
 const uint SharcProbes = 8u;
 const float SharcBaseCell = 0.25;
@@ -3644,7 +3673,7 @@ void Shade(ivec2 pixel, bool trace) {
     vec3 sample_radiance = vec3(0.0);
 #endif
     const float gi_tmax = GiTMax();
-#ifndef RT_GI_FAST
+#if !defined(RT_GI_FAST) || defined(RT_GI_SHARC)
     const bool sharc_on = SharcOn() && bounces > 0u;
     const bool sharc_update = sharc_on && SharcUpdatePath(pixel);
 #endif
@@ -3652,7 +3681,7 @@ void Shade(ivec2 pixel, bool trace) {
         vec3 ray_origin = origin;
         vec3 dir = CosineDirection(n, state);
         vec3 throughput = vec3(1.0);
-#ifndef RT_GI_FAST
+#if !defined(RT_GI_FAST) || defined(RT_GI_SHARC)
         const vec3 sum_before = sum;
         uint sharc_slot = SharcNone;
 #endif
@@ -3712,6 +3741,44 @@ void Shade(ivec2 pixel, bool trace) {
                 break;
             }
             const vec3 hit = ray_origin + dir * t;
+#if !defined(RT_GI_FAST) || defined(RT_GI_SHARC)
+            // Pre-HitSurface SHaRC lookup using geometric face normal: on cache hits (~75-85% of
+            // traced primary GI rays), skips HitSurface (UVs + albedo + normal map textures),
+            // HitMaterialCached, DirectLit (light grid + 2 shadow rays), and bounce 2 completely.
+            if (sharc_on && seg == 0u
+#ifndef RT_GI_FAST
+                && GiDebug() == 0u
+#endif
+            ) {
+                const vec3 sharc_n = HitFaceNormal(id, primitive, rotation, dir);
+                uvec2 sharc_key;
+                float sharc_size;
+                if (SharcMakeKey(hit, sharc_n, sharc_key, sharc_size)) {
+                    const uint found = SharcFind(sharc_key);
+                    vec3 cached;
+                    if (!sharc_update && found != SharcNone && t > sharc_size * SharcMinRayCells &&
+                        SharcRead(found, cached)) {
+#ifdef RT_RESTIR_INIT
+                        if (i == 0u) {
+                            sample_pos = hit;
+                            sample_normal = sharc_n;
+                            if (mirror_t >= 0.0) {
+                                const vec3 up = WorldUp();
+                                sample_pos = hit - up * (2.0 * dot(hit - mirror_p, up));
+                                sample_normal = reflect(sharc_n, up);
+                            }
+                        }
+#endif
+                        sum += cached;
+#ifndef RT_GI_FAST
+                        source_sum += SourceColor(SourceSharc);
+#endif
+                        break;
+                    }
+                    sharc_slot = found != SharcNone ? found : SharcInsert(sharc_key);
+                }
+            }
+#endif
             Surface surface = HitSurface(id, primitive, barycentrics, rotation);
 #ifndef RT_GI_FAST
             if (i == 0u && seg == 0u && surface.valid) {
@@ -3753,8 +3820,9 @@ void Shade(ivec2 pixel, bool trace) {
                 HitRadianceCached(hit_on_screen, hit_ip, false, dir, id, surface, true, source);
             }
             if (seg >= 1u && LastBounceCache()) {
-                sum += throughput * HitRadianceCached(hit_on_screen, hit_ip, false, dir, id, surface,
-                                                      false, source);
+                sum += throughput *
+                       HitRadianceCached(hit_on_screen, hit_ip, false, dir, id, surface, false,
+                                         source);
 #ifndef RT_GI_FAST
                 source_sum += SourceColor(source);
 #endif
@@ -3774,18 +3842,20 @@ void Shade(ivec2 pixel, bool trace) {
                 hn = -hn;
             }
 #ifndef RT_GI_FAST
-            uvec2 sharc_key;
-            float sharc_size;
-            if (sharc_on && seg == 0u && SharcMakeKey(hit, hn, sharc_key, sharc_size)) {
-                const uint found = SharcFind(sharc_key);
-                vec3 cached;
-                if (!sharc_update && found != SharcNone && t > sharc_size * SharcMinRayCells &&
-                    SharcRead(found, cached)) {
-                    sum += cached;
-                    source_sum += SourceColor(SourceSharc);
-                    break;
+            if (sharc_on && seg == 0u && GiDebug() != 0u) {
+                uvec2 sharc_key;
+                float sharc_size;
+                if (SharcMakeKey(hit, hn, sharc_key, sharc_size)) {
+                    const uint found = SharcFind(sharc_key);
+                    vec3 cached;
+                    if (!sharc_update && found != SharcNone && t > sharc_size * SharcMinRayCells &&
+                        SharcRead(found, cached)) {
+                        sum += cached;
+                        source_sum += SourceColor(SourceSharc);
+                        break;
+                    }
+                    sharc_slot = found != SharcNone ? found : SharcInsert(sharc_key);
                 }
-                sharc_slot = found != SharcNone ? found : SharcInsert(sharc_key);
             }
 #endif
             const vec4 hit_mat =
@@ -3810,7 +3880,7 @@ void Shade(ivec2 pixel, bool trace) {
             ray_origin = hit + hn * (Bias() + abs(hit.z) * 2e-4);
             dir = CosineDirection(hn, state);
         }
-#ifndef RT_GI_FAST
+#if !defined(RT_GI_FAST) || defined(RT_GI_SHARC)
         if (sharc_slot != SharcNone) {
             const vec3 value = sum - sum_before;
             if (Finite(value)) {
