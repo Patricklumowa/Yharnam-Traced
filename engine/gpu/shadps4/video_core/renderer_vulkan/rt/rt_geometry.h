@@ -74,6 +74,10 @@ constexpr uint32_t MaskKept = 0x04;
 // to it (rt_direct.comp / rt_gi.comp Transmittance), instead of a closest-hit search.
 constexpr uint32_t MaskPortal = 0x08;
 constexpr uint32_t MaskWater = 0x10;
+// Thin-card / foliage / double-sided / glass subset of MaskSolid/MaskKept (rt_direct.comp ThinCard
+// & ThinMoonVisibility), and its complement of strictly opaque one-sided solids (MaskThick).
+constexpr uint32_t MaskThin = 0x20;
+constexpr uint32_t MaskThick = 0x40;
 // The game's moon and cloud layer (rt_gi.h SkyLayerPs): only the sky layer pass traces it.
 // Every other ray mask leaves this bit out (0x6F / 0x7F in the shaders).
 constexpr uint32_t MaskSky = 0x80;
