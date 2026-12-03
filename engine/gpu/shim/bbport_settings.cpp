@@ -332,7 +332,7 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     } else if (key == "cheat_consumables") {
         v.cheat_consumables = i != 0;
     } else if (key == "cheat_gun_range") {
-        v.cheat_gun_range = CheatChoice(key, value, CheatGunRanges, "off, 150, 200 or 300");
+        v.cheat_gun_range = CheatChoice(key, value, CheatGunRanges, "off, 150, 200, 300, 500, 750 or 1000");
     } else if (key == "cheat_echo_multiplier") {
         v.cheat_echo_multiplier = CheatChoice(key, value, CheatEchoMultipliers, "1, 2, 5 or 10");
     } else if (key == "pt_enabled") {
