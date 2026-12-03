@@ -127,8 +127,8 @@ public:
     Frame* PrepareLastFrame();
 
     /// bbport: frame generation: a flip was queued for the swap thread (+1) or reached it (-1).
-    void NoteFlipQueued(int delta) {
-        frame_gen->NoteFlipQueued(delta);
+    void NoteFlipQueued(int delta, u64 ready_tick = 0) {
+        frame_gen->NoteFlipQueued(delta, ready_tick);
     }
 
 private:
@@ -140,9 +140,12 @@ private:
 
     /// bbport: frame generation: a free generated frame (its last present done), or null.
     Frame* TakeGeneratedFrame();
-    /// Shows the generated frame of `frame` (if made and in time), then waits for the real one's
-    /// slot. True when it was shown.
-    bool PresentGenerated(Frame* frame, Frame* generated);
+    /// Shows the generated frame of `frame` (after `frame->ready_tick` finishes on the GPU, if
+    /// made and without a real backlog), then waits for the real frame's half-frame slot.
+    /// Outputs when `frame` became GPU-ready and when `generated->present_done` finished on the GPU.
+    bool PresentGenerated(Frame* frame, Frame* generated,
+                          FrameGenerator::Clock::time_point& out_ready_at,
+                          FrameGenerator::Clock::time_point& out_gen_gpu_done);
 
     /// bbport: HDR output. A swapchain-sized image of the SDR format (the frame letterboxed into
     /// it, or the menu layer drawn into it), sampled by the HDR encode pass.
@@ -212,9 +215,9 @@ private:
     /// bbport: frame generation and its own presentation frames (outside free_queue: the game
     /// never waits for one; a busy one is in a frame on its way to the swap thread).
     std::unique_ptr<FrameGenerator> frame_gen;
-    /// One per game frame between preparation and the swap thread: with 2, every third frame
-    /// found both busy and got no generated frame (100 FPS shown instead of 120, beta 9.8).
-    static constexpr size_t NumGeneratedFrames = 4;
+    /// One per game frame between preparation and the swap thread: 5 ensures GPU-paced
+    /// WaitForRealSlot never starves TakeGeneratedFrame() with BB_FRAMES_AHEAD=1.
+    static constexpr size_t NumGeneratedFrames = 5;
     std::array<Frame, NumGeneratedFrames> generated_frames{};
     std::array<std::atomic<bool>, NumGeneratedFrames> generated_busy{};
     /// bbport: DLSS Frame Generation (vk_streamline.h); owns per-slot depth, motion, HUD-less,
