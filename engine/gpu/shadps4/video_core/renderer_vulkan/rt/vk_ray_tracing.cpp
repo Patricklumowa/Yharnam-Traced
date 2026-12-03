@@ -1877,6 +1877,7 @@ void RayTracing::ReadLiveKnobs() {
     gi_fog = !Rt::KnobIs("BB_RT_GI_FOG", '0');
     gi_at_composite = !Rt::KnobIs("BB_RT_GI_AT_COMPOSITE", '0');
     gi_denoise = u32(EnvU64("BB_RT_GI_DENOISE", 2, 0, 8));
+    rr_gi_denoise = u32(EnvU64("BB_RT_RR_GI_DENOISE", gi_denoise, 0, 8));
     const char* unresolved_env = Rt::Knob("BB_RT_ALPHA_UNRESOLVED");
     alpha_skip_unresolved = !unresolved_env || std::strcmp(unresolved_env, "solid") != 0;
     fx_smoke_opacity = EnvFloat("BB_RT_FX_SMOKE_OPACITY", 0.6f, 0.0f, 4.0f);
@@ -4084,7 +4085,7 @@ void RayTracing::AddGlows(std::span<const Rt::GlowCapture> captures) {
         if (lamp->hits > 0 && lamp->seen == frame) {
             if (!lamp->locked) {
                 for (size_t k = 0; k < 3; ++k) {
-                    lamp->color[k] += (color[k] - lamp->color[k]) * 0.1f;
+                    lamp->color[k] = std::max(lamp->color[k], color[k]);
                 }
                 lamp->extent = std::max(lamp->extent, c.extent_max);
             }
@@ -4117,7 +4118,7 @@ void RayTracing::AddGlows(std::span<const Rt::GlowCapture> captures) {
             const float w = 1.0f / float(std::min(lamp->hits, 63u) + 1u);
             for (size_t k = 0; k < 3; ++k) {
                 lamp->world[k] += (world[k] - lamp->world[k]) * w;
-                lamp->color[k] += (color[k] - lamp->color[k]) * w;
+                lamp->color[k] = color[k];
             }
             lamp->extent += (c.extent_max - lamp->extent) * w;
             ++lamp->hits;
@@ -4144,8 +4145,8 @@ void RayTracing::TintLampLights() {
     }
     const float hue_blue = lamp_hue[2] / lamp_hue[0];
     for (Rt::Light& l : direct_lights) {
-        if (l.kind != Rt::LightKind::Point || l.camera_fixed || l.held || l.shader_name == nullptr ||
-            std::strcmp(l.shader_name, "GlowLamp") == 0) {
+        if (l.kind != Rt::LightKind::Point || l.camera_fixed || l.held || l.draw_limited ||
+            l.shader_name == nullptr || std::strcmp(l.shader_name, "GlowLamp") == 0) {
             continue;
         }
         const auto& c0 = l.color;
@@ -4226,16 +4227,18 @@ void RayTracing::AddGlowLights(const Rt::Affine* view) {
         float d2;
         size_t k;
         s64 kx, kz, ky;
+        float strength;
     };
     std::vector<Pick> picks;
     size_t locked_count = 0;
     size_t covered_count = 0;
     for (size_t k = 0; k < glow_lamps.size(); ++k) {
         GlowLamp& g = glow_lamps[k];
+        float strength = 1.0f;
         // Light a warm, stationary capture promptly. Only confirmed fixtures may outlive
         // a short gap in the game's glow draws.
         if (!g.locked) {
-            if (frame - g.seen > GlowObservationWindow || g.hits == 0) {
+            if (frame - g.seen > 1 || g.hits == 0) {
                 continue;
             }
             if (Rt::CarriedFlameAt(direct_tracks.list, light_frame, g.world)) {
@@ -4243,7 +4246,8 @@ void RayTracing::AddGlowLights(const Rt::Affine* view) {
                 g.drift = 0.0f;
                 continue;
             }
-            if (g.drift > glow_max_drift || g.hits < std::min(glow_min_hits, 4u)) {
+            strength = Rt::ObservedGlowWeight(frame, g.seen, g.hits, glow_min_hits);
+            if (strength == 0.0f || g.drift > glow_max_drift) {
                 continue;
             }
             g.locked = g.steady_streak >= glow_min_hits;
@@ -4295,6 +4299,7 @@ void RayTracing::AddGlowLights(const Rt::Affine* view) {
             s64(std::llround(double(g.world[0]) * 1000.0)),
             s64(std::llround(double(g.world[2]) * 1000.0)),
             s64(std::llround(double(g.world[1]) * 1000.0)),
+            strength,
         });
     }
 
@@ -4313,6 +4318,8 @@ void RayTracing::AddGlowLights(const Rt::Affine* view) {
         std::array<float, 3> world{};
         float d2 = 0.0f;
         bool in_view = false;
+        bool confirmed = false;
+        float strength = 0.0f;
         s64 kx = 0, kz = 0, ky = 0;
     };
     std::vector<Group> all_groups;
@@ -4335,9 +4342,18 @@ void RayTracing::AddGlowLights(const Rt::Affine* view) {
         if (!hit) {
             hit = &all_groups.emplace_back();
         }
+        // A flash beside a confirmed lamp must not shift or brighten the lamp.
+        if (hit->confirmed && !g.locked) {
+            continue;
+        }
+        if (g.locked && !hit->confirmed) {
+            *hit = {};
+        }
+        hit->confirmed |= g.locked;
+        hit->strength = std::max(hit->strength, pick.strength);
         for (size_t c = 0; c < 3; ++c) {
             hit->sum[c] += g.world[c];
-            hit->color[c] = std::max(hit->color[c], g.color[c]);
+            hit->color[c] = std::max(hit->color[c], g.color[c] * pick.strength);
         }
         hit->weight += 1.0f;
     }
@@ -4392,10 +4408,11 @@ void RayTracing::AddGlowLights(const Rt::Affine* view) {
         l.emitter = true;
         l.lamp = true;
         l.housed = true;
+        l.draw_limited = !g.confirmed;
         l.shadow_gap = std::max(shadow_gap, 0.34f);
         l.shader_name = "GlowLamp";
         // No game light, so no track: the lamp gets the fixed-flame flicker from its position.
-        if (emitter_steady_flicker > 0.0f) {
+        if (g.confirmed && emitter_steady_flicker > 0.0f) {
             const double t =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - flicker_t0).count();
             const float k = std::exp(emitter_steady_flicker *
@@ -4406,6 +4423,9 @@ void RayTracing::AddGlowLights(const Rt::Affine* view) {
             }
         }
         if (Rt::EmitterFalloff(l, glow_range, lamp_source, 0.0f, emitter_peak, glow_flame)) {
+            if (!g.confirmed) {
+                l.radius *= std::sqrt(g.strength);
+            }
             direct_lights.push_back(l);
             ++glow_added_last;
         }
@@ -7037,18 +7057,32 @@ void RayTracing::LogDirSets() {
     }
 }
 
-void RayTracing::SetLightKeepCamera(const SceneInputs& inputs) noexcept {
+void RayTracing::PrepareSceneLights(const SceneInputs& inputs) {
     light_keep_proj = {inputs.projection[0], inputs.projection[1]};
     light_keep_cam = inputs.camera_valid;
     if (light_keep_cam) {
         light_keep_inv_view = inputs.inv_view;
     }
+    if (!light_capture) {
+        return;
+    }
+    if (light_frame == frame) {
+        EndLightFrame();
+    }
+    if (prepared_light_frame == frame) {
+        return;
+    }
+    // No captured light batch yet. Retire stale energy before any pass uploads
+    // the cached list. A later batch in this frame can still replace these slots.
+    prepared_light_frame = frame;
+    Rt::ExpireUndrawnLights(direct_lights, direct_tracks.list, frame, direct_keep);
 }
 
 void RayTracing::EndLightFrame() {
     if (light_draws.empty() && pending_lights.empty()) {
         return;
     }
+    prepared_light_frame = light_frame;
     const auto start = std::chrono::steady_clock::now();
     LogDirSets();
     ApplySetReadback();
@@ -7147,6 +7181,20 @@ void RayTracing::EndLightFrame() {
                     has_flame = f->second.has_flame;
                     fv_measured = f->second.measured;
                     fv = f->second.last;
+                }
+                const auto& track = direct_tracks.list[i];
+                if (Rt::UseAuthoredFlash(track, housed || fire_pit)) {
+                    l.draw_limited = true;
+                    l.emitter = false;
+                    l.shadow_gap = std::max(shadow_gap, 0.24f);
+                    if (l.age != 0) {
+                        l.color = {};
+                        l.spec = {};
+                    }
+                    continue;
+                }
+                if (f != fill_vis.end() && !mobile && !l.held && track.held_until == 0) {
+                    Rt::LampFloor(l, fill_vis_lamp_min);
                 }
             }
             const bool lamp = !mobile && housed && game_r >= lamp_rmin && game_r <= lamp_rmax;
@@ -7547,9 +7595,6 @@ void RayTracing::ApplyFillVis() {
             if (wisp) {
                 continue;
             }
-        }
-        if (l.emitter && !carried && !held) {
-            Rt::LampFloor(l, fill_vis_lamp_min);
         }
         if (carried && direct_light_log > 0.0f && light_frame >= fill_vis_carried_log + 60) {
             fill_vis_carried_log = light_frame;
@@ -8912,10 +8957,7 @@ void RayTracing::OnLightComposite(const SceneInputs& inputs, u64 ps_hash) {
         TraceImage("scene depth", inputs.depth);
     }
     acc_frame = ~0ull;
-    SetLightKeepCamera(inputs);
-    if (light_capture && light_frame == frame) {
-        EndLightFrame();
-    }
+    PrepareSceneLights(inputs);
     if (Rt::effects_paused.load(std::memory_order_relaxed) && !light_draws_skipped_this_frame) {
         return;
     }
@@ -10017,10 +10059,7 @@ void RayTracing::OnAfterComposite(const SceneInputs& inputs) {
         ++gi_early_composites;
         return;
     }
-    SetLightKeepCamera(inputs);
-    if (light_capture && light_frame == frame) {
-        EndLightFrame();
-    }
+    PrepareSceneLights(inputs);
     CpuTimer timer{hitch_log, hitch.gi};
     if (RecordGi(inputs)) {
         gi_composite_frame = frame;
@@ -10032,10 +10071,7 @@ void RayTracing::OnDispatch(u64 cs_hash, const SceneInputs& inputs) {
     if (!enabled || cs_hash != trigger_hash || last_post_frame == frame) {
         return;
     }
-    SetLightKeepCamera(inputs);
-    if (light_capture && light_frame == frame) {
-        EndLightFrame();
-    }
+    PrepareSceneLights(inputs);
     if (!(gi_enabled || debug_mode || shadows_enabled || fog_enabled)) {
         return;
     }
@@ -11194,6 +11230,11 @@ bool RayTracing::RecordGi(const SceneInputs& inputs) {
     } else if (gi_debug >= 11) {
         apply_mode = debug_valid ? 6 : 0;
     }
+    // GI can run before the upscaler. Only use the RR override after an actual
+    // RR evaluation in this or the preceding frame, and start fresh on a cut.
+    const bool use_rr_filter = rr_gi_denoise != gi_denoise && !cut && toggles.rr &&
+                               BbSettings::Get().upscaler == BbSettings::UpscalerDlss &&
+                               rr_evaluated_frame != ~0ull && frame - rr_evaluated_frame <= 1;
     const ApplyConstants apply_push{
         .width = float(color.width),
         .height = float(color.height),
@@ -11202,7 +11243,7 @@ bool RayTracing::RecordGi(const SceneInputs& inputs) {
         .max_history = float(gi_max_history),
         .albedo_valid = albedo_valid ? 1u : 0u,
         .records = Rt::MaterialSlots(capacity.records) - 1,
-        .denoise = gi_denoise,
+        .denoise = use_rr_filter ? rr_gi_denoise : gi_denoise,
         .debug_threshold = gi_debug_threshold,
         .glass_keep = keep_valid ? (glass_debug == 3 ? 2u : 1u) : 0u,
         .halos = halo_count,
@@ -12124,17 +12165,6 @@ void RayTracing::ReportHitch() {
 void RayTracing::FinishFrame(const SceneInputs& inputs) {
     SyncSettings();
     PollHot();
-    if (light_capture && light_frame != frame) {
-        // With no light draws at all, EndLightFrame never merges this frame. Stop the
-        // previous batch lighting the next frame while preserving its stable slot IDs.
-        const size_t tracked = std::min(direct_tracks.list.size(), direct_lights.size());
-        for (size_t i = 0; i < tracked; ++i) {
-            if (Rt::CarriedLightExpired(direct_tracks.list[i], frame, direct_keep)) {
-                direct_lights[i].color = {};
-                direct_lights[i].spec = {};
-            }
-        }
-    }
     const u32 triangles = u32(std::min<u64>(
         [&] {
             u64 total = 0;
