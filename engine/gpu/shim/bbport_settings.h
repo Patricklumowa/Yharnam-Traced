@@ -64,7 +64,7 @@ static_assert(sizeof(OutputWidths) / sizeof(OutputWidths[0]) == OutputCount &&
 int OutputWidth(int index);
 int OutputHeight(int index);
 inline constexpr int CheatOff = 0, CheatInfinite = -1, CheatMaxAmount = 99;
-inline constexpr int CheatGunRanges[] = {0, 150, 200, 300};
+inline constexpr int CheatGunRanges[] = {0, 150, 200, 300, 500, 750, 1000};
 inline constexpr int CheatEchoMultipliers[] = {1, 2, 5, 10};
 inline constexpr float HdrPaperWhiteDefault = 200.0f, HdrPaperWhiteMin = 10.0f, HdrPaperWhiteMax = 500.0f;
 inline constexpr float HdrPeakDefault = 1000.0f, HdrPeakMin = 10.0f, HdrPeakMax = 4000.0f;
