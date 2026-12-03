@@ -97,7 +97,9 @@ using PFN_CreateFeature1 = NgxResult (*)(VkDevice, VkCommandBuffer, int feature,
 using PFN_EvaluateFeature = NgxResult (*)(VkCommandBuffer, const NgxHandle*, const NgxParameter*,
                                           void* progress_callback);
 using PFN_ReleaseFeature = NgxResult (*)(NgxHandle*);
-using PFN_Shutdown1 = NgxResult (*)(VkDevice);
+// The raw NGX core export also writes the number of remaining devices.
+// The SDK's single-argument public wrapper normally supplies this storage.
+using PFN_Shutdown1 = NgxResult (*)(VkDevice, unsigned int& devices_left);
 
 // NVSDK_NGX_Parameter declares Set and Get overloads for unsigned long long, float, double,
 // unsigned int, int, two D3D resource pointers and void*, then Reset. Calls go through its
@@ -697,7 +699,8 @@ struct DlssUpscaler::Impl {
         // bbport: with Streamline loaded its DLSS Frame Generation shares NGX on this device and
         // shuts it down itself (slShutdown, after this).
         if (!Streamline::Loaded()) {
-            shutdown(VkDevice(instance.GetDevice()));
+            unsigned int devices_left = 0;
+            shutdown(VkDevice(instance.GetDevice()), devices_left);
         }
     }
 };
@@ -714,7 +717,11 @@ bool DlssUpscaler::Available() const noexcept {
 }
 
 bool DlssUpscaler::RayReconstructionAvailable() const noexcept {
-    return impl->ray_reconstruction_available;
+    return impl->ray_reconstruction_available && !impl->rr_failed;
+}
+
+bool DlssUpscaler::UsingRayReconstruction() const noexcept {
+    return impl->feature && impl->key.ray_recon && !impl->rr_failed;
 }
 
 bool DlssUpscaler::Record(const Fsr4Upscaler::Frame& frame) {
