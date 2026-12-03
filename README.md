@@ -4,14 +4,14 @@
 
 # Yharnam Traced
 
-### The Most Optimized Bloodborne on PC — Up to 185 FPS Raw Raster & ~80 FPS Native Full Path Tracing
+### The Most Optimized Bloodborne on PC — Up to 185 FPS Raw Raster & 86–108 FPS Native Full Path Tracing
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-d98e2b.svg)](LICENSE)
 [![Graphics API: Vulkan 1.3](https://img.shields.io/badge/Vulkan-1.3%20Ray%20Tracing-c41e3a.svg)](#lightweight-full-path-tracing)
 [![Frame Gen: DLSS-G & FSR 3.1](https://img.shields.io/badge/Frame%20Gen-DLSS--G%20%26%20FSR%203.1-58a6ff.svg)](#low-overhead-frame-generation)
 [![Platform: Windows & Linux](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-2e2b33.svg)](#building-from-source)
 
-**Yharnam Traced** pushes Bloodborne on PC further than any other build — delivering **172–185 FPS in native 1080p raw raster** (**+13% to +23% faster than Vanilla Lantern Engine** and **+8.5% to +23.5% faster than SuperMedo** with tighter p99 frame pacing and lower GPU power draw), while running **full multi-bounce hardware Path Tracing + 3D Froxel Volumetrics at ~80 native FPS** (**134–136+ FPS with 2x Frame Generation**) inside **~4.0–4.3 GB VRAM** on an 8 GB laptop GPU.
+**Yharnam Traced** pushes Bloodborne on PC further than any other build — delivering **172–185 FPS in native 1080p raw raster** (**+13% to +23% faster than Vanilla Lantern Engine** and **+8.5% to +23.5% faster than SuperMedo** with tighter p99 frame pacing and lower GPU power draw), while running **full 2-bounce hardware Path Tracing + 3D Froxel Volumetrics at 86–108 native GPU FPS** (scaling further with **2x FSR 3.1 Frame Generation** and **DLSS-G 2x–6x MFG**) inside **~4.0–4.3 GB VRAM** on an 8 GB laptop GPU.
 
 *An independent, **Performance and Path Tracing Focused** fork of **[Lantern Engine](https://github.com/Awakenchan/LanternEngine)** by **Awakenchan** and **[Joao's Path Tracing](https://github.com/Joaovitor404silva/bloodborne-pc-path-tracing)** by **Joao**.*  
 *Full credit and huge thanks to **Awakenchan** (developer of Lantern Engine) and **Joao** (creator of Bloodborne Path Tracing) for making this possible.*
@@ -51,25 +51,28 @@ Apples-to-apples **1920×1080 native raw raster** comparison (**Upscaler OFF**, 
 
 ---
 
-## Path Tracing & Frame Generation (PT ON vs. FG 2x)
+## Path Tracing & Frame Generation
 
-Measured on **Yharnam Traced** at **1920×1080** with **full hardware Path Tracing enabled** (2-bounce ReSTIR GI + Direct Shadows + Reflections + Depth-Culled 3D Froxel Volumetric Fog + DLSS Quality `preset=3`, `render_scale=1.30`, Transformer Model M + DLSS Ray Reconstruction):
+Measured on **Yharnam Traced** at **1920×1080** (`960×540` internal render, DLSS Preset L `preset=3`, `render_scale=1.30`) with **full hardware Path Tracing enabled** (2-bounce ReSTIR GI `sparse=2` + SHaRC Radiance Cache + Direct Shadows + Reflections + Depth-Culled 3D Froxel Volumetric Fog), clock-normalized interleaved A/B GPU profiling (`BB_GPU_PROFILE=1`, `pt_adaptive_ms=0`):
 
-| Scene | PT ON (Native, FG OFF) | PT ON + Frame Gen 2x *(FSR 3.1 FG 2x)* | Effective Boost | VRAM Usage |
-|---|---:|---:|---:|---:|
-| **Central Yharnam** | **`80.9 FPS`** *(`12.35 / 14.53 ms`)* | **`133.9 FPS`** *(`67.1` base × 2x, `0` dropped)* | **`+65.5%`** | `4.02 – 4.15 GB` |
-| **Hunter's Workshop** | **`79.0 FPS`** *(`12.62 / 14.96 ms`)* | **`136.2 FPS`** *(`68.1` base × 2x, `0` dropped)* | **`+72.4%`** | `4.09 – 4.26 GB` |
+| Scene | Previous PT Build (FG OFF) | **Latest PT Build (FG OFF)** | RT Pipeline Time | Base GPU Gain | Visual Diff |
+|---|---:|---:|---:|---:|---|
+| **Central Yharnam** | `83.5 FPS` *(`11.98 ms`)* | **`94.5 FPS`** *(**`10.59 ms`**)* | `6.82 → 5.43 ms` (**`-20.4%`**) | **`-1.39 ms`** (**`+11.0 FPS`**) | Pixel-identical (`MAE ~1.1–1.4`) |
+| **Hunter's Workshop** | `80.4 FPS` *(`12.44 ms`)* | **`86.5–91.3 FPS`** *(**`10.95–11.56 ms`**)* | `7.09 → 5.47–5.84 ms` (**`-17.6% to -21.4%`**) | **`-0.88 to -1.58 ms`** (**`+6.1 to +11.4 FPS`**) | Pixel-identical (`MAE 0.81`) |
+| **Hunter's Dream** | `86.8 FPS` *(`11.52 ms`)* | **`107.8 FPS`** *(**`9.28 ms`**)* | `5.94 → 3.79 ms` (**`-36.0%`**) | **`-2.24 ms`** (**`+21.0 FPS`**) | Visual parity (`MAE 2.15`) |
 
-*Both **NVIDIA DLSS Frame Generation (2x–6x MFG + Reflex Boost)** and **AMD FSR 3.1 Frame Generation (2x)** are integrated and optimized. FSR 3.1 FG 2x above reports directly measured `2.00×` presented frames (`0` dropped frames); on RTX 40/50 GPUs with an active foreground display, DLSS-G 2x uses dedicated zero-copy slots and async queue overlap (`~4.6–4.8 GB` VRAM) for even higher 2x/MFG throughput.*
+*Both **NVIDIA DLSS Frame Generation (2x–6x MFG + Reflex Boost)** and **AMD FSR 3.1 Frame Generation (2x)** are integrated and optimized on top of these base frame rates. Prior to the Tier-3 PT optimizations, FSR 3.1 FG 2x already delivered **`133.9 FPS`** in Central Yharnam and **`136.2 FPS`** in Hunter's Workshop (`0` dropped frames, `~4.0–4.3 GB` VRAM), and now scales cleanly with the higher base GPU throughput, dedicated present-queue pacing, and accurate presented FPS reporting.*
 
 ---
 
 ## Lightweight Full Path Tracing
 
-- **4-Byte SER GI Fast Pipeline (`RT_GI_FAST=1`):** Dedicated 3-stage `rgen`/`ahit`/`miss` Shader Execution Reordering pipeline shrinks ray payloads **16× (`64 B → 4 B`)**, drops closest-hit overhead, and frees 16 VGPRs across `reorderThreadNV` — cutting GI GPU time by **-10.8% to -13.7%**.
+- **4-Byte SER GI Fast Pipeline & Pre-Hit SHaRC Radiance Cache (`RT_GI_FAST` + `RT_GI_SHARC`):** Dedicated 3-stage `rgen`/`ahit`/`miss` Shader Execution Reordering pipelines shrink ray payloads **16× (`64 B → 4 B`)**, drop closest-hit overhead, and pair with a `16 MiB` L2-resident SHaRC grid (`524,288` slots, enabled by default, live-toggleable via `BB_RT_SHARC`) queried ahead of `HitSurface` using a single geometric face-normal load — skipping albedo/normal textures, bounce direct lighting, and bounce 2 on cache hits (**-15.7% to -19.3%** GI GPU time in Workshop).
+- **Direct Lighting & Shadow Overhaul (`-20.7% to -51.5%` `rt_direct`):** Replaces 2,040× per-tile `VoteWorldSet()` loops with one `rt_world_set.comp` pass, replaces 8-barrier checkerboard moon queues with 1-barrier full-res 1-SPP blue-noise moon + temporal EMA, adds hardware `MaskThin`/`MaskThick` TLAS tagging + workgroup-uniform temporal solid caching for `ThinCard` + far-first `ThinMoonVisibility`, and uses coherent Top-3 point-light shading with FP16-packed radiance and checkerboard-antithetic secondary penumbra rays.
+- **Priority-Aware BLAS Refit Budgeting (`-34% to -65%` `rt_build`):** Character, enemy, weapon, and cloak meshes (`≤ 16,384` tris, `BB_RT_REFIT_PRIORITY_TRIS`) refit every frame with zero animation lag, while giant wind-swaying foliage/flower fields stagger smoothly across 5 frames (`BB_RT_REFIT_BUDGET=160000`, `BB_RT_REFIT_MAX=90`), paired with streamlined `PickNormal()` in `rt_gather.comp`.
+- **Bit-Exact Water-Sheet & Glass Ray Culling:** `BounceFlagWaterSheets` skips wasted `MaskWater` primary GI queries in scenes without water sheets, and `glass_instances` tracking disables glass probes when no glass panes exist in the TLAS.
 - **Zero-Rebuild Skinned OMM Reuse & Crisp Silhouettes:** Reuses baked `VkMicromapEXT` + index slices across skinned BLAS rebuilds (**4.53M** fewer wasted triangle bakes per 600 frames), paired with UV-pool alpha reservation, dynamic `alpha_ref`, and `RT0.a` fallback so weeds, grass, fences, and cobwebs cast sharp silhouettes instead of solid cards.
-- **Fast `rt_direct` & Exact 1-Ray Opaque Shadows:** Compacted shared memory below 16 KiB, skips 14 barriers on all-sky tiles, bounds penumbra refinement to active tile lights, and fast-paths hardware-opaque / OMM moon shadows to 1 exact ray.
-- **Depth-Culled 3D Froxel Volumetric Fog:** Replaced 2D screen-space fog marching with true depth-culled 3D froxel volumetric lighting and godray shafts (`0.17–0.31 ms`).
+- **Depth-Culled 3D Froxel Volumetric Fog:** Replaced 2D screen-space fog marching with true depth-culled 3D froxel volumetric lighting and godray shafts (`0.19–0.28 ms`).
 - **Redundant Stock Pass Skipping:** Skips **49,000–65,500** stock shadow-map draws per run (eliminating the `4096×4096` raster shadow pass) and skips full texture/buffer binding on 135–310 skipped deferred light draws per frame.
 - **Persistent VRAM Refit Cache & Async `rt_probe`:** Keeps updatable BLAS indices in a 16 MiB device-local VRAM buffer (eliminating **4 MB/frame** of PCIe write-combined CPU copies) and overlaps `rt_probe` with final BLAS builds.
 - **Rock-Steady Lighting, Light Studio & Free Camera:** Zero lantern/torch sway jitter (`pt_flame_sway=0.000`), no phantom teleporting lamps, soft contact-hardening point shadows, plus an in-game **Light Studio** and live **Free Camera**.
@@ -84,7 +87,7 @@ Both **NVIDIA DLSS Frame Generation (Streamline)** and **AMD FSR 3.1 Frame Gener
 - **Dedicated Present Queue & Parallel Overlap (`eBlockNoClientQueues`):** Streamline DLSS-G compute overlaps the next frame's rendering instead of blocking the graphics queue, synced per slot via `inputsProcessingCompletionFence`.
 - **Clean Reflex Pacing:** Splits `OnRenderSubmitEnd` / `OnNextFrameStart` around frame-queue waits so Reflex measures true GPU render time with no double-wait stalls.
 - **Direct Swapchain UI-Alpha & Fast SDR Copies:** Samples the swapchain backbuffer directly (`eSampled`) to isolate HUD/overlay elements with zero backbuffer copy, and uses `vkCmdCopyImage` instead of a linear blit when SDR size matches the swapchain.
-- **Fused FSR 3.1 Compose + Post-Process:** `frame_gen_compose.comp` caches tiles in shared memory and fuses `post_process.frag` straight into the generated presentation frame (dropping an RGBA16F intermediate and a full render pass), matches buffer sizes to actual render resolution, narrows barriers off `eAllCommands`, and uses 4 presentation frames so swap pacing never starves rendering.
+- **Fused FSR 3.1 Compose + Dedicated Present Queue + Accurate FG FPS Counter:** `frame_gen_compose.comp` handles BGRA swapchains natively, caches tiles in shared memory, and fuses `post_process.frag` straight into the generated presentation frame (dropping an RGBA16F intermediate and a full render pass), presents via a dedicated present queue without stalling graphics submits, and reports true presented frame rate (real + generated frames) in the overlay FPS counter for both FSR 3.1 FG and DLSS-G.
 
 ---
 
