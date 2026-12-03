@@ -134,6 +134,16 @@ int main() {
     { std::ofstream file(path); file << "cheat_gun_range=300\ncheat_echo_multiplier=10\n"; }
     BbSettings::Load();
     assert(s.cheat_gun_range == 300 && s.cheat_echo_multiplier == 10);
+    for (int r : {500, 750, 1000}) {
+        { std::ofstream file(path); file << "cheat_gun_range=" << r << "\n"; }
+        BbSettings::Load();
+        assert(s.cheat_gun_range == r);
+        BbSettings::Save();
+        assert(Read(path).find("cheat_gun_range=" + std::to_string(r) + "\n") != std::string::npos);
+    }
+    { std::ofstream file(path); file << "cheat_gun_range=1200\n"; }
+    BbSettings::Load();
+    assert(s.cheat_gun_range == 0);
     { std::ofstream file(path); file << "cheat_gun_range=off\ncheat_echo_multiplier=x2\n"; }
     BbSettings::Load();
     assert(s.cheat_gun_range == 0 && s.cheat_echo_multiplier == 1);
