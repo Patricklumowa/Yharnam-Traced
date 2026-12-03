@@ -12,16 +12,22 @@ layout(binding = 1) uniform sampler2D hudless_tex;   // the same frame before th
 layout(binding = 2) uniform sampler2D generated_tex; // interpolated between HUD-less frames
 layout(binding = 3) uniform writeonly image2D out_img;
 layout(push_constant) uniform Params {
-    float threshold;  // a difference above this is UI
+    float threshold;  // a difference above this is UI (in encoded sRGB / UNORM space)
     float gamma_val;  // post_process.frag gamma (1.0 default)
     uint apply_pp;    // 1: apply post-process and write directly to presentation frame
     uint hdr;         // post_process.frag hdr flag
     uint srgb_input;  // post_process.frag srgb_input flag
+    uint srgb_views;  // 1: real_tex and hudless_tex are sRGB views decoded to linear by HW
 };
 
 shared float s_diff[10][18];
 
 const float cutoff = 0.0031308, a = 1.055, b = 0.055, d = 12.92;
+vec3 ToSrgb(vec3 rgb) {
+    rgb = max(rgb, vec3(0.0));
+    return mix(a * pow(rgb, vec3(1.0 / 2.4)) - b, d * rgb, lessThan(rgb, vec3(cutoff)));
+}
+
 vec3 ApplyGamma(vec3 rgb) {
     rgb = max(rgb, vec3(0.0));
     return mix(
@@ -41,7 +47,13 @@ vec3 ApplyDegamma(vec3 rgb) {
 
 float SampleDiff(ivec2 pixel, ivec2 size) {
     const ivec2 p = clamp(pixel, ivec2(0), size - 1);
-    const vec3 diff = abs(texelFetch(real_tex, p, 0).rgb - texelFetch(hudless_tex, p, 0).rgb);
+    vec3 r = texelFetch(real_tex, p, 0).rgb;
+    vec3 h = texelFetch(hudless_tex, p, 0).rgb;
+    if (srgb_views != 0u) {
+        r = ToSrgb(r);
+        h = ToSrgb(h);
+    }
+    const vec3 diff = abs(r - h);
     return max(diff.r, max(diff.g, diff.b));
 }
 
@@ -55,7 +67,9 @@ void main() {
     // Load the interior 16x8 tile (retaining `real` for the output blend).
     const vec3 real = texelFetch(real_tex, clamped, 0).rgb;
     const vec3 hudless = texelFetch(hudless_tex, clamped, 0).rgb;
-    const vec3 d0 = abs(real - hudless);
+    const vec3 r_cmp = srgb_views != 0u ? ToSrgb(real) : real;
+    const vec3 h_cmp = srgb_views != 0u ? ToSrgb(hudless) : hudless;
+    const vec3 d0 = abs(r_cmp - h_cmp);
     s_diff[ly + 1u][lx + 1u] = max(d0.r, max(d0.g, d0.b));
 
     // Load the 52 one-pixel halo cells around the 16x8 tile.
