@@ -743,7 +743,10 @@ private:
 class Scheduler {
 public:
     /// `threaded_recording`: Vulkan commands passed to Record() are recorded by a worker thread.
-    explicit Scheduler(const Instance& instance, bool threaded_recording = false);
+    /// `use_present_queue`: submit to Instance::GetPresentQueue() (dedicated queue in the same
+    /// graphics family, when available) so swapchain copy/overlay never stalls behind draw work.
+    explicit Scheduler(const Instance& instance, bool threaded_recording = false,
+                       bool use_present_queue = false);
     ~Scheduler();
 
     /// Sends the current execution context to the GPU
@@ -1262,6 +1265,7 @@ private:
     std::vector<std::unique_ptr<SubmissionBatch>> all_batches;
     std::vector<SubmissionBatch*> free_batches; ///< guarded by recorder_mutex
     bool async_submit = false; ///< BB_ASYNC_SUBMIT (default on)
+    bool use_present_queue = false; ///< bbport: submit to dedicated present queue when available
     std::atomic<u64> submitted_tick{0}; ///< the last tick handed to the queue (WaitSubmitted)
     u32 current_segment = 0;
     std::atomic<u32> active_worker{0}; ///< the worker of current_segment (it spins for work)
