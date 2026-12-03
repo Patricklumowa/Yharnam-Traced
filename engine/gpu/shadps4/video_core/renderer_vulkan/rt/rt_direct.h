@@ -737,6 +737,7 @@ constexpr float DirectStaticDistance = 0.6f;
 // once the game stops drawing it. A light that shows up for only a few frames (the player's
 // follow light slipping past the camera-fixed filter next to the torch, hot101) is not a lamp.
 constexpr uint32_t DirectKeepMinFrames = 30;
+constexpr uint64_t HeldParticleGrace = 4;
 
 struct DirectTrack {
     Light light{};
@@ -767,14 +768,17 @@ struct LightKeepView {
 
 enum class FlameMatch { None, Nearby, Held };
 
+inline bool WithinHeldRange(const Light& light) {
+    const auto& p = light.position;
+    return p[0] * p[0] + p[1] * p[1] + p[2] * p[2] <= HeldCameraDistance * HeldCameraDistance;
+}
+
 inline FlameMatch MatchFlameParticles(const Light& light,
                                       std::span<const std::array<float, 3>> particles) {
     if (!FlameColour(light)) {
         return FlameMatch::None;
     }
-    const auto& p = light.position;
-    const bool near_camera = p[0] * p[0] + p[1] * p[1] + p[2] * p[2] <=
-                             HeldCameraDistance * HeldCameraDistance;
+    const bool near_camera = WithinHeldRange(light);
     FlameMatch match = FlameMatch::None;
     for (const auto& fx : particles) {
         const float dx = fx[0] - light.world[0], dy = fx[1] - light.world[1], dz = fx[2] - light.world[2];
@@ -816,7 +820,32 @@ inline bool SphereInFrustum(const std::array<float, 3>& p, float r, float xs, fl
 
 inline bool CarriedLightExpired(const DirectTrack& t, uint64_t frame, uint32_t keep) {
     const uint64_t age = frame - t.seen;
-    return (t.light.held && age != 0) || (t.mobile && age > keep);
+    // A continuing game draw may outlast the weapon particles. Once it finally
+    // stops, that same track must not qualify for static fixture retention.
+    return ((t.light.held || t.held_until != 0) && age != 0) || (t.mobile && age > keep);
+}
+
+// A newly observed point emitter could be a weapon impact. Use its authored
+// brightness and radius until motion or fixture evidence identifies a lasting source.
+inline bool UseAuthoredFlash(const DirectTrack& t, bool fixture) {
+    if (t.light.kind != LightKind::Point || !t.light.emitter || fixture) {
+        return false;
+    }
+    if (t.held_until != 0 && t.held_until != t.seen + HeldParticleGrace + 1) {
+        return true; // the last draw has outlived the held flame FX
+    }
+    return !t.mobile && t.frames < DirectKeepMinFrames && WithinHeldRange(t.light);
+}
+
+inline void ExpireUndrawnLights(std::span<Light> rendered, std::span<const DirectTrack> tracks,
+                                uint64_t frame, uint32_t keep) {
+    for (size_t i = 0; i < rendered.size(); ++i) {
+        if (rendered[i].draw_limited ||
+            (i < tracks.size() && CarriedLightExpired(tracks[i], frame, keep))) {
+            rendered[i].color = {};
+            rendered[i].spec = {};
+        }
+    }
 }
 
 inline bool KeepOffscreenLight(const DirectTrack& t, uint64_t frame_no, uint32_t keep,
@@ -922,7 +951,6 @@ inline uint32_t MergeDirectLights(const std::vector<Light>& frame, uint64_t fram
             ++duplicates;
             continue;
         }
-        constexpr uint64_t HeldParticleGrace = 4;
         const uint64_t held_until = l.held ? frame_no + HeldParticleGrace + 1 : 0;
         if (best >= 0) {
             DirectTrack& bt = tracks.list[size_t(best)];
@@ -932,7 +960,9 @@ inline uint32_t MergeDirectLights(const std::vector<Light>& frame, uint64_t fram
             bt.mobile = bt.mobile || mx * mx + my * my + mz * mz >
                                          DirectStaticDistance * DirectStaticDistance;
             bt.light = l;
-            if (l.held || !FlameColour(l)) {
+            // A fixed lamp can briefly coincide with hand FX. Seeing it still
+            // anchored after the camera moves away distinguishes it from a torch.
+            if (l.held || !FlameColour(l) || (bt.held_until && !bt.mobile && !WithinHeldRange(l))) {
                 bt.held_until = held_until;
             }
             bt.light.held = frame_no < bt.held_until;
