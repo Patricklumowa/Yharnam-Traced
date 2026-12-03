@@ -132,14 +132,15 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     : window{window_}, liverpool{liverpool_},
       instance{window, EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled(),
                EmulatorSettings.IsVkCrashDiagnosticEnabled()},
-      draw_scheduler{instance, true}, present_scheduler{instance}, flip_scheduler{instance},
+      draw_scheduler{instance, true}, present_scheduler{instance, false, true},
+      flip_scheduler{instance},
       swapchain{instance, window}, runtime{instance, draw_scheduler},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, liverpool)},
       texture_cache{rasterizer->GetTextureCache()} {
     const u32 num_images = swapchain.GetImageCount();
-    // bbport: at least 4 presentation frames so FSR 3.1's WaitForRealSlot (~half a frame on the
-    // swap thread) never starves GetRenderFrame() on the GPU command thread.
-    const u32 num_frames = std::max(num_images, 4u);
+    // bbport: at least 5 presentation frames so FSR 3.1's GPU-paced WaitForRealSlot (~half a
+    // frame after GPU completion on the swap thread) never starves GetRenderFrame().
+    const u32 num_frames = std::max(num_images, 5u);
     const vk::Device device = instance.GetDevice();
 
     // Create presentation frames.
@@ -1192,20 +1193,42 @@ Frame* Presenter::TakeGeneratedFrame() {
     return nullptr;
 }
 
-bool Presenter::PresentGenerated(Frame* frame, Frame* generated) {
+bool Presenter::PresentGenerated(Frame* frame, Frame* generated,
+                                 FrameGenerator::Clock::time_point& out_ready_at,
+                                 FrameGenerator::Clock::time_point& out_gen_gpu_done) {
     // Its commands went out with the real frame's submission.
     if (frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()) {
         draw_scheduler.WaitSubmitted(frame->ready_tick);
     }
+    const bool ok = std::atomic_ref<bool>(generated->generated_ok).load(std::memory_order_acquire);
+    // bbport: wait until the GPU actually completes this frame's rendering + interpolation before
+    // presenting the generated half-frame and starting WaitForRealSlot. Otherwise both presents
+    // queue on the same uncompleted ready_tick and finish ~0.1 ms apart on the GPU, so Mailbox
+    // immediately discards the generated frame before scanout (and Immediate shows it for ~10 lines).
+    if (ok && frame->ready_semaphore && frame->ready_tick > 0 && window.GetWidth() != 0 &&
+        window.GetHeight() != 0) {
+        const vk::Semaphore sem = frame->ready_semaphore;
+        const u64 val = frame->ready_tick;
+        const vk::SemaphoreWaitInfo wait_info{
+            .semaphoreCount = 1,
+            .pSemaphores = &sem,
+            .pValues = &val,
+        };
+        (void)instance.GetDevice().waitSemaphores(wait_info, 2'000'000'000ull);
+    }
+    out_ready_at = FrameGenerator::Clock::now();
     bool shown = false;
-    if (std::atomic_ref<bool>(generated->generated_ok).load(std::memory_order_acquire) &&
-        frame_gen->ShouldPresentGenerated()) {
-        const auto start = FrameGenerator::Clock::now();
+    if (ok && window.GetWidth() != 0 && window.GetHeight() != 0 &&
+        frame_gen->ShouldPresentGenerated(frame->ready_semaphore)) {
         hdr_gain_source = frame; // HDR output: the real frame's gain map (PresentHdr)
         Present(generated, true, false);
         hdr_gain_source = nullptr;
+        // Wait for the generated present's copy+overlay submission on the present queue (~0.15 ms
+        // since ready_tick is already complete) so WSI actually receives it before half-frame pacing.
+        (void)instance.GetDevice().waitForFences(generated->present_done, true, 2'000'000'000ull);
+        out_gen_gpu_done = FrameGenerator::Clock::now();
         shown = true;
-        frame_gen->WaitForRealSlot(start);
+        frame_gen->WaitForRealSlot(out_ready_at, out_gen_gpu_done);
     }
     const auto index = size_t(generated - generated_frames.data());
     generated_busy[index].store(false, std::memory_order_release);
@@ -1214,9 +1237,10 @@ bool Presenter::PresentGenerated(Frame* frame, Frame* generated) {
 
 void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
     // bbport: frame generation: one more swapchain image while it is on; the generated frame
-    // goes first, the real one half a game frame later.
+    // goes first once GPU work completes, the real one half a game frame later.
     const bool real_game_frame = !is_reusing_frame && is_game_frame;
-    const auto present_start = FrameGenerator::Clock::now();
+    auto ready_at = FrameGenerator::Clock::now();
+    FrameGenerator::Clock::time_point gen_gpu_done{};
     bool generated_made = false, generated_shown = false;
     if (real_game_frame) {
         if (swapchain.SetExtraImages(frame_gen->WantsExtraImage() ? 1 : 0) &&
@@ -1227,12 +1251,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         }
         if (Frame* generated = std::exchange(frame->generated, nullptr)) {
             generated_made = true;
-            generated_shown = PresentGenerated(frame, generated);
+            generated_shown = PresentGenerated(frame, generated, ready_at, gen_gpu_done);
         }
     }
+    double gpu_gap_ms = 0.0;
     const auto note_real = [&] {
         if (real_game_frame && frame_gen->Enabled()) {
-            frame_gen->OnRealPresented(present_start, generated_shown, generated_made);
+            frame_gen->OnRealPresented(ready_at, gpu_gap_ms, generated_shown, generated_made);
         }
     };
 
@@ -1508,6 +1533,12 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     if (!presented) {
         dlss_fg->BeforeSwapchainChange();
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
+    }
+    if (generated_shown) {
+        (void)instance.GetDevice().waitForFences(frame->present_done, true, 2'000'000'000ull);
+        gpu_gap_ms =
+            std::chrono::duration<double, std::milli>(FrameGenerator::Clock::now() - gen_gpu_done)
+                .count();
     }
 
     free_frame();
