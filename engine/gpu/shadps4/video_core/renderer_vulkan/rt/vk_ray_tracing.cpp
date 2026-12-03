@@ -46,6 +46,7 @@
 #include "video_core/host_shaders/rt_restir_gi_init_rgen.h"
 #include "video_core/host_shaders/rt_restir_gi_init_ser_rgen.h"
 #include "video_core/host_shaders/rt_restir_gi_init_ser_fast_rgen.h"
+#include "video_core/host_shaders/rt_restir_gi_init_ser_fast_sharc_rgen.h"
 #include "video_core/host_shaders/rt_gi_ahit.h"
 #include "video_core/host_shaders/rt_gi_ser_fast_ahit.h"
 #include "video_core/host_shaders/rt_gi_chit.h"
@@ -244,6 +245,8 @@ constexpr u32 WorldSetWord = u32((offsetof(Rt::GiParams, sharc) + 12) / 4);
 // FogParams.cfg.w, read by rt_fog.comp WorldSetId().
 constexpr u32 FogWorldSetWord = u32((offsetof(Rt::FogParams, cfg) + 12) / 4);
 static_assert(offsetof(Rt::FogParams, cfg) == 96);
+// DirectParams.world_set_pad.x, written once by rt_world_set.comp and read by rt_direct.comp.
+constexpr u32 DirectWorldSetWord = u32(offsetof(Rt::DirectParams, world_set_pad) / 4);
 constexpr u32 FogFroxelW = 128u;
 constexpr u32 FogFroxelH = 72u;
 constexpr u32 FogFroxelD = 48u;
@@ -773,7 +776,7 @@ RayTracing::RayTracing(const Instance& instance_, Scheduler& scheduler_, Runtime
     Log("Ray tracing: refits keep the camera space of their last full build %s "
         "(BB_RT_REFIT_ANCHOR, off refits in the current camera space)\n",
         refit_anchor ? "on" : "off");
-    cache.max_refits = u32(EnvU64("BB_RT_REFIT_MAX", 45, 1, 1000));
+    cache.max_refits = u32(EnvU64("BB_RT_REFIT_MAX", 90, 1, 1000));
     emissive_target_index = int(EnvU64("BB_RT_EMISSIVE_TARGET", Rt::EmissiveTargetDefault, 0, 0xFF));
     if (emissive_target_index == 0xFF || emissive_target_index >= int(gbuffer_targets.size())) {
         emissive_target_index = -1;
@@ -975,14 +978,18 @@ RayTracing::RayTracing(const Instance& instance_, Scheduler& scheduler_, Runtime
             shadow_gap, shadow_debug, shadow_spec_target);
     }
     rebuild_budget.Reset(EnvU64("BB_RT_REBUILD_BUDGET", 1u << 20, 0, 1u << 30));
-    refit_budget.Reset(EnvU64("BB_RT_REFIT_BUDGET", 0, 0, 1u << 30),
-                       EnvU64("BB_RT_REFIT_HOLD", 3, 1, 60));
-    Log("Ray tracing: refit budget %llu triangles per frame (BB_RT_REFIT_BUDGET, 0 unlimited), "
-        "skinned BLAS over it keep their last pose for up to %llu frames (BB_RT_REFIT_HOLD), "
+    refit_budget.Reset(EnvU64("BB_RT_REFIT_BUDGET", 160000, 0, 1u << 30),
+                       EnvU64("BB_RT_REFIT_HOLD", 5, 1, 60),
+                       EnvU64("BB_RT_REFIT_PRIORITY_TRIS", 16384, 0, 1u << 30));
+    Log("Ray tracing: refit budget %llu triangles per frame (BB_RT_REFIT_BUDGET, 0 unlimited, "
+        "priority <= %llu tris BB_RT_REFIT_PRIORITY_TRIS), "
+        "large BLAS over it keep their last pose for up to %llu frames (BB_RT_REFIT_HOLD), "
         "hitch log %s above %.0f ms (BB_RT_HITCH_LOG, BB_RT_HITCH_MS); skinned BLAS rebuilt "
         "after %u refits (BB_RT_REFIT_MAX), built for %s (BB_RT_SKIN_FAST_TRACE); log written "
         "by a background thread: %s (BB_RT_LOG_ASYNC)\n",
-        (unsigned long long)refit_budget.Budget(), (unsigned long long)refit_budget.MaxHold(),
+        (unsigned long long)refit_budget.Budget(),
+        (unsigned long long)refit_budget.PriorityTriangles(),
+        (unsigned long long)refit_budget.MaxHold(),
         hitch_log ? "on" : "off", hitch_threshold_ms, cache.max_refits,
         skin_fast_trace ? "fast trace" : "fast build", LogWriter::Instance().Async() ? "on" : "off");
     Log("Ray tracing: live switches from BB_RT_CFG (startup values from the env): GI %u, direct "
@@ -1605,7 +1612,8 @@ bool RayTracing::CreateFeatureRings(const Rt::LiveToggles& f) {
          !host_ring(fog_params_ring, FogParamsSlotBytes,
                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) ||
         (f.direct &&
-         (!host_ring(direct_params_ring, DirectParamsSlotBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
+         (!host_ring(direct_params_ring, DirectParamsSlotBytes,
+                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
           !host_ring(direct_lights_ring, DirectLightsSlotBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
           !host_ring(direct_sets_ring, Rt::DirectSetBytes,
                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
@@ -1810,7 +1818,7 @@ void RayTracing::ReadLiveKnobs() {
     ao_falloff = EnvU64("BB_RT_AO_FALLOFF", 1, 0, 1) != 0;
     ao_occlude_y = EnvU64("BB_RT_AO_Y", 1, 0, 1) != 0;
     gi_tmax_m = u32(EnvU64("BB_RT_GI_TMAX", 0, 0, Rt::GiTmaxMax));
-    gi_sharc = EnvU64("BB_RT_SHARC", 0, 0, 1) != 0;
+    gi_sharc = EnvU64("BB_RT_SHARC", 1, 0, 1) != 0;
     gi_last_bounce_cache = EnvU64("BB_RT_GI_LAST_BOUNCE_CACHE", 1, 0, 1) != 0;
     gi_bounces = u32(EnvU64("BB_RT_BOUNCES", 2, 0, Rt::MaxBounces));
     adaptive_ms = EnvFloat("BB_RT_ADAPTIVE_MS", 12.0f, 0.0f, float(Rt::AdaptiveBudgetMaxMs));
@@ -2936,11 +2944,16 @@ bool RayTracing::CreatePipelines(const Rt::LiveToggles& f) {
         return false;
     }
     const bool rt_plain_new = f.gi_pipeline && !restir_gi_rt_pipelines[0];
-    const bool rt_ser_new = f.gi_ser && (!restir_gi_rt_pipelines[1] || !restir_gi_rt_pipelines[2]);
+    const bool rt_ser_new =
+        f.gi_ser && (!restir_gi_rt_pipelines[1] || !restir_gi_rt_pipelines[2] ||
+                     !restir_gi_rt_pipelines[3]);
     if (rt_plain_new || rt_ser_new) {
         bool ser_ok = !rt_ser_new || CreateGiRtPipeline(restir_init_bindings, 1);
         if (ser_ok && f.gi_ser && !restir_gi_rt_pipelines[2]) {
             CreateGiRtPipeline(restir_init_bindings, 2);
+        }
+        if (ser_ok && f.gi_ser && !restir_gi_rt_pipelines[3]) {
+            CreateGiRtPipeline(restir_init_bindings, 3);
         }
         if (!ser_ok) {
             Log("Ray tracing: GI pipeline SER variant failed, SER unavailable\n");
@@ -3044,7 +3057,7 @@ bool RayTracing::CreateGiRtPipeline(
         }
         restir_gi_rt_pipeline_layout = std::move(pipeline_layout_result.value);
     }
-    const bool ser_fast = variant == 2;
+    const bool ser_fast = variant == 2 || variant == 3;
     const std::array<vk::RayTracingShaderGroupCreateInfoKHR, 3> groups{{
         {.type = vk::RayTracingShaderGroupTypeKHR::eGeneral,
          .generalShader = 0,
@@ -3063,9 +3076,10 @@ bool RayTracing::CreateGiRtPipeline(
          .intersectionShader = VK_SHADER_UNUSED_KHR},
     }};
     const std::span<const u32> raygen =
-        ser_fast   ? std::span<const u32>(RT_RESTIR_GI_INIT_SER_FAST_RGEN)
-        : variant  ? std::span<const u32>(RT_RESTIR_GI_INIT_SER_RGEN)
-                   : std::span<const u32>(RT_RESTIR_GI_INIT_RGEN);
+        variant == 3 ? std::span<const u32>(RT_RESTIR_GI_INIT_SER_FAST_SHARC_RGEN)
+        : variant == 2 ? std::span<const u32>(RT_RESTIR_GI_INIT_SER_FAST_RGEN)
+        : variant      ? std::span<const u32>(RT_RESTIR_GI_INIT_SER_RGEN)
+                       : std::span<const u32>(RT_RESTIR_GI_INIT_RGEN);
     std::vector<vk::ShaderModule> modules;
     std::vector<vk::PipelineShaderStageCreateInfo> stages;
     if (ser_fast) {
@@ -3118,7 +3132,7 @@ bool RayTracing::CreateGiRtPipeline(
         gi_sbt = Rt::GiSbt(props.shaderGroupHandleSize, props.shaderGroupHandleAlignment,
                            props.shaderGroupBaseAlignment);
         void* mapped = nullptr;
-        gi_sbt_buffer.size = u64(gi_sbt.size) * 3;
+        gi_sbt_buffer.size = u64(gi_sbt.size) * 4;
         if (!CreateRawBuffer(instance, gi_sbt_buffer.size,
                              VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR, true,
                              props.shaderGroupBaseAlignment, gi_sbt_buffer.buffer,
@@ -5884,6 +5898,7 @@ bool RayTracing::Build(const SceneInputs& inputs) {
     u64 unresolved_count = 0;
     flips_last = 0;
     portal_instances = 0;
+    glass_instances = 0;
     water_sheets = 0;
     water_puddles = 0;
     if (pick_enabled) {
@@ -5970,9 +5985,14 @@ bool RayTracing::Build(const SceneInputs& inputs) {
         const Rt::CacheEntry* omm_entry = alpha_instance && !fi.blended ? entry : nullptr;
         const bool omm_instance = omm_entry && omm_entry->omm && omm_entry->omm_ready;
         // Glass panes go through the any-hit loops, which let rays pass them (rt_gi/rt_direct).
-        const bool glass_instance =
-            glass_pass && (fi.glass_mask || GlassDraw(fi.tag.ps, entry ? entry->triangles : 0u));
+        const bool any_glass = fi.glass_mask || GlassDraw(fi.tag.ps, entry ? entry->triangles : 0u);
+        const bool glass_instance = glass_pass && any_glass;
+        if (data.mask == Rt::MaskSolid || data.mask == Rt::MaskKept) {
+            const bool thin_cand = alpha_instance || any_glass || fi.tag.cull == 0u;
+            data.mask |= thin_cand ? Rt::MaskThin : Rt::MaskThick;
+        }
         portal_instances += !hidden && PortalDraw(fi.tag.ps, entry ? entry->triangles : 0u) ? 1u : 0u;
+        glass_instances += !hidden && any_glass ? 1u : 0u;
         water_sheets += !hidden && data.mask == Rt::MaskWater ? 1u : 0u;
         water_puddles += !hidden && data.mask != 0 && data.mask != Rt::MaskWater && WaterDraw(fi.tag.ps) ? 1u : 0u;
         data.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
@@ -6717,13 +6737,13 @@ RayTracing::GpuSets RayTracing::ObtainGpuLightSets(u64 max_age) {
 void RayTracing::RecordWorldSet(vk::ImageView depth_view, vk::ImageView g3_view,
                                 const vk::DescriptorBufferInfo& sets, u32 set_count, u32 width,
                                 u32 height, vk::Buffer params, u64 params_offset, u32 word,
-                                u32 slot_bytes) {
+                                u32 slot_bytes, bool ignore_gi_knob) {
     using Stage = vk::PipelineStageFlagBits2;
     using Access = vk::AccessFlagBits2;
     using Type = vk::DescriptorType;
     // Same switch as the direct pass (BB_RT_MOON_WORLD=0 keeps each pixel's own set there too);
     // BB_RT_GI_WORLD_SET=0 (live) turns off only this vote, for A/B against the direct pass.
-    if (!world_set_pipeline || !moon_world || !gi_world_set || set_count == 0) {
+    if (!world_set_pipeline || !moon_world || (!ignore_gi_knob && !gi_world_set) || set_count == 0) {
         return;
     }
     const u32 target_word = word == ~0u ? WorldSetWord : word;
@@ -6755,7 +6775,8 @@ void RayTracing::RecordWorldSet(vk::ImageView depth_view, vk::ImageView g3_view,
             write(2, Type::eStorageBuffer, nullptr, &sets),
             write(3, Type::eStorageBuffer, nullptr, &out_info),
         }};
-        Barrier(cmdbuf, Stage::eHost | rt_stages, Access::eHostWrite | Access::eShaderRead,
+        Barrier(cmdbuf, Stage::eHost | Stage::eTransfer | rt_stages,
+                Access::eHostWrite | Access::eTransferWrite | Access::eShaderWrite | Access::eShaderRead,
                 Stage::eComputeShader, Access::eShaderWrite | Access::eShaderRead);
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, ws_pipe);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, ws_layout, 0, writes);
@@ -8995,7 +9016,7 @@ void RayTracing::RecordDirect(const SceneInputs& inputs) {
     }
     if (auto* profiler = GpuProfiler::Get()) {
         if (restir_enabled) {
-            profiler->Mark(0xB1A5'0008ull, [] { return std::string{"ray tracing restir"}; });
+            profiler->Mark(0xB1A5'0009ull, [] { return std::string{"ray tracing restir"}; });
         } else {
             profiler->Mark(0xB1A5'0006ull, [] { return std::string{"ray tracing direct"}; });
         }
@@ -9236,6 +9257,7 @@ void RayTracing::RecordDirect(const SceneInputs& inputs) {
         .ambient_cut = {ambient_cool[0], ambient_cool[1], ambient_cool[2], ambient_cut},
         .ambient_spec_cut = {spec_cut_frame == frame ? 0.0f : ambient_spec_cut, ambient_keep_lo,
                              ambient_keep_hi, ambient_keep_lit},
+        .world_set_pad = {0u, 0u, 0u, 0u},
     };
     std::memcpy(direct_params_ring.mapped + u64(slot) * direct_params_ring.slot_bytes, &params,
                 sizeof(params));
@@ -9363,6 +9385,11 @@ void RayTracing::RecordDirect(const SceneInputs& inputs) {
     const CrumbStamp crumb_a = NextCrumb();
     const CrumbStamp crumb_b = use_restir ? NextCrumb() : CrumbStamp{};
     const bool host_barrier = !use_restir && (pick_px[0] >= 0.0f || kept_probe_on);
+    if (g3_valid && sets_valid && moon_world) {
+        RecordWorldSet(depth.view, g3.view, sets_info, direct_set_count, depth.width, depth.height,
+                       direct_params_ring.buffer, u64(slot) * direct_params_ring.slot_bytes,
+                       DirectWorldSetWord, DirectParamsSlotBytes, true);
+    }
 
     scheduler.Record([t_begin, t_end, depth_info, diffuse_info, specular_info, normal_info, g3_info,
                       g1_info, mask_info, params_info, lights_info, sets_info, surfaces_info,
@@ -9557,7 +9584,7 @@ void RayTracing::RecordReflect(const SceneInputs& inputs) {
     // See-through glass: glass pixels also scale the irradiance target (binding 28,
     // r11f_g11f_b10f). Not when the direct pass runs after us and adds the pane's diffuse back
     // (reflect_first, BB_RT_DIRECT_BASE=1): there the pane diffuse stays.
-    const bool glass = glass_on && !glass_ps.empty();
+    const bool glass = glass_on && !glass_ps.empty() && (glass_instances > 0 || glass_debug != 0);
     const bool glass_after_direct =
         !(direct_enabled && direct_mode == Rt::DirectWrite::Add && direct_base);
     const auto& acc_diffuse_image = texture_cache.GetImage(acc_diffuse);
@@ -10900,7 +10927,8 @@ bool RayTracing::RecordGi(const SceneInputs& inputs) {
                        (albedo_valid ? Rt::BounceFlagAlbedo : 0u) |
                        (emissive_valid ? Rt::BounceFlagEmissive : 0u) |
                        (portal_instances ? Rt::BounceFlagPortals : 0u) |
-                       (water_on ? Rt::BounceFlagWater : 0u);
+                       ((water_on && (water_sheets > 0 || water_puddles > 0)) ? Rt::BounceFlagWater : 0u) |
+                       ((water_on && water_sheets > 0) ? Rt::BounceFlagWaterSheets : 0u);
     u32 light_count = 0;
     u32 set_count = 0;
     GpuSets gpu_sets{};
@@ -11282,8 +11310,9 @@ void RayTracing::RecordRestirGi(const SceneInputs& inputs, const Bound& depth, u
     const bool use_rt_init = gi_rt_pipeline;
     const bool sharc_active = gi_sharc && gi_bounces_used > 0 && sharc_pipeline && sharc_grid.buffer;
     const u32 rt_variant =
-        (gi_rt_ser && restir_gi_rt_pipelines[2] && gi_debug == 0 && !sharc_active && gi_spp == 1)
-            ? 2u
+        (gi_rt_ser && gi_debug == 0 && gi_spp == 1)
+            ? (sharc_active && restir_gi_rt_pipelines[3] ? 3u
+               : (!sharc_active && restir_gi_rt_pipelines[2] ? 2u : 1u))
             : (gi_rt_ser ? 1u : 0u);
     const vk::Pipeline init_pipe =
         use_rt_init ? *restir_gi_rt_pipelines[rt_variant] : *restir_gi_init_pipeline;
