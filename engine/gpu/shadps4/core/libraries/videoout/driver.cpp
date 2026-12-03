@@ -482,10 +482,11 @@ static void LogLoad(double seconds, u64 flips, double worst_ms, u64 slow) {
 void VideoOutDriver::Flip(const Request& req) {
     BbFreeze::NoteFlip();
     // Update HDR status before presenting, then present the frame (bbport: on the swap thread).
-    // bbport: frame generation drops its generated frame while the next flip waits here.
-    presenter->NoteFlipQueued(1);
-    RunPresenter([this, frame = req.frame, hdr = req.port->is_hdr] {
-        presenter->NoteFlipQueued(-1);
+    // bbport: frame generation drops its generated frame only on a real GPU backlog.
+    const u64 ready_tick = req.frame ? req.frame->ready_tick : 0;
+    presenter->NoteFlipQueued(1, ready_tick);
+    RunPresenter([this, frame = req.frame, hdr = req.port->is_hdr, ready_tick] {
+        presenter->NoteFlipQueued(-1, ready_tick);
         presenter->SetHDR(hdr);
         presenter->Present(frame);
     });
