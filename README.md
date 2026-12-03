@@ -105,6 +105,8 @@ Both **NVIDIA DLSS Frame Generation (Streamline)** and **AMD FSR 3.1 Frame Gener
 
 The personalized **Yharnam Traced** launcher features a dark obsidian & warm lantern-light UI with a dedicated **Path Tracing** page (`lantern.ini`) to configure GI, shadows, reflections, 3D froxel fog, DLSS Ray Reconstruction, and atmosphere settings before launching.
 
+Ray Reconstruction uses the normal GI spatial filter by default. To compare how much fine detail and noise reach RR, set `BB_RT_RR_GI_DENOISE=0` in the launch environment. This bypasses the spatial filter after a successful RR evaluation. Removing the override restores the normal filter. Compare the same moving reflection and dark wall at the same render resolution.
+
 | Key / Input | Action |
 |---|---|
 | `Insert` or `L3 + R3` | Open the in-game **Graphics, Path Tracing, Light Studio & Free Camera** overlay |
