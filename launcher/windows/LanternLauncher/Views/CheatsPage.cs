@@ -55,7 +55,8 @@ namespace BloodborneLauncher.Views
             IniToggle(SymbolRegular.EyeOff24, L.T("Stealth"), L.T("Enemies don't notice you and your steps make no noise"), "cheat_stealth");
             IniToggle(SymbolRegular.Shield24, L.T("No weapon wear"), L.T("Equipped weapons are kept at full durability, so no repairs"), "cheat_no_durability");
             ComboRow(SymbolRegular.Target24, L.T("Firearm range"), L.T("How far firearm bullets travel (pistols, rifles, blunderbuss, cannons)"),
-                new[] { new Choice(L.T("Normal"), "off"), new Choice("150%", "150"), new Choice("200%", "200"), new Choice("300%", "300") },
+                new[] { new Choice(L.T("Normal"), "off"), new Choice("150%", "150"), new Choice("200%", "200"), new Choice("300%", "300"),
+                        new Choice("500%", "500"), new Choice("750%", "750"), new Choice("1000%", "1000") },
                 () => Ini.Get("cheat_gun_range", "off"), v => Ini.Set("cheat_gun_range", v));
 
             Group(L.T("Blood Echoes"));
