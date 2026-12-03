@@ -2790,7 +2790,7 @@ bool TemporalUpscaler::RecordFsr4(vk::CommandBuffer cmdbuf, Fsr4Upscaler::Image 
     const bool hdr_input = color.format == vk::Format::eR16G16B16A16Sfloat ||
                            color.format == vk::Format::eR32G32B32A32Sfloat ||
                            color.format == vk::Format::eB10G11R11UfloatPack32;
-    if (use_dlss && !rr_failed && ray_tracing && ray_tracing->RayReconstructionWanted() &&
+    if (use_dlss && ray_tracing && ray_tracing->RayReconstructionWanted() &&
         dlss->RayReconstructionAvailable()) {
         if (!rr_guides) {
             rr_guides = std::make_unique<DlssGuides>(instance, scheduler, runtime, texture_cache,
@@ -2851,6 +2851,9 @@ bool TemporalUpscaler::RecordFsr4(vk::CommandBuffer cmdbuf, Fsr4Upscaler::Image 
         .ray_recon = rr_guides_out,
     };
     const bool ok = use_dlss ? dlss->Record(frame) : fsr4->Record(frame);
+    if (ray_tracing) {
+        ray_tracing->NoteRayReconstruction(ok && use_dlss && dlss->UsingRayReconstruction());
+    }
     if (ok && rr_linear_frame) {
         rr_guides->Tonemap(cmdbuf, {vk::Image(output_image), *output_view, ow, oh,
                                     vk::Format::eR16G16B16A16Sfloat});
