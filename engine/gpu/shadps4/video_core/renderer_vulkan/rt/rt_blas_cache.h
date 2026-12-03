@@ -903,9 +903,10 @@ private:
 
 class RefitBudget {
 public:
-    void Reset(uint64_t budget_, uint64_t max_hold_) {
+    void Reset(uint64_t budget_, uint64_t max_hold_, uint64_t priority_triangles_ = 16384) {
         budget = budget_;
         max_hold = max_hold_;
+        priority_triangles = priority_triangles_;
         used = 0;
     }
     void BeginFrame(uint64_t frame_) {
@@ -916,7 +917,20 @@ public:
         return stale >= max_hold && (frame + id) % max_hold == 0;
     }
     bool Take(uint64_t triangles, uint64_t stale, uint32_t id) {
-        if (budget && used && used + triangles > budget && !Due(stale, id)) {
+        if (!budget) {
+            used += triangles;
+            return true;
+        }
+        // Small/character/enemy/weapon/cloak meshes always refit every frame (zero animation lag).
+        if (triangles <= priority_triangles) {
+            return true;
+        }
+        // Huge wind-swaying foliage/flower fields stagger smoothly across max_hold frames so
+        // frame times stay rock-steady without alternating heavy/light spikes.
+        if (stale < max_hold && (frame + id) % max_hold != 0) {
+            return false;
+        }
+        if (used && used + triangles > budget && stale < max_hold * 2) {
             return false;
         }
         used += triangles;
@@ -925,9 +939,10 @@ public:
     uint64_t Used() const { return used; }
     uint64_t Budget() const { return budget; }
     uint64_t MaxHold() const { return max_hold; }
+    uint64_t PriorityTriangles() const { return priority_triangles; }
 
 private:
-    uint64_t budget{}, used{}, max_hold{3}, frame{};
+    uint64_t budget{}, used{}, max_hold{5}, priority_triangles{16384}, frame{};
 };
 
 enum class Step : uint32_t { Hit, Refit, Rebuild, Defer, Hold };
