@@ -142,17 +142,20 @@ public:
 
     // Swap thread.
 
-    /// A flip was queued for the swap thread (+1) or reached it (-1).
-    void NoteFlipQueued(int delta) {
-        queued_flips.fetch_add(delta, std::memory_order_relaxed);
-    }
-    /// A real frame with a generated one arrived: whether to show the generated one now.
-    bool ShouldPresentGenerated();
-    /// After the generated frame was presented at `shown`: waits until the real one's slot.
-    void WaitForRealSlot(Clock::time_point shown);
-    /// After every real frame: its arrival (`start`, before the generated one) and whether a
-    /// generated one was shown. Measures the game's interval, the overload guard, the stats.
-    void OnRealPresented(Clock::time_point start, bool generated_shown, bool generated_made);
+    /// A flip was queued for the swap thread (+1) or reached it (-1), with its draw ready_tick.
+    void NoteFlipQueued(int delta, u64 ready_tick = 0);
+    /// A real frame with a generated one finished on the GPU: whether to show the generated one.
+    /// Drops only on a genuine backlog (2+ queued flips, or the next queued flip's GPU work is
+    /// already complete), never merely because BB_FRAMES_AHEAD has 1 frame rendering on the GPU.
+    bool ShouldPresentGenerated(vk::Semaphore draw_semaphore);
+    /// After the generated frame finished presenting on the GPU at `gen_gpu_done` (for a game
+    /// frame that became GPU-ready at `ready_at`): waits until the real frame's half-frame slot.
+    void WaitForRealSlot(Clock::time_point ready_at, Clock::time_point gen_gpu_done);
+    /// After every real frame: when its GPU work finished (`ready_at`), the actual GPU completion
+    /// gap between the generated and real presents (`gpu_gap_ms`), and whether a generated frame
+    /// was shown. Measures the game's interval, actual shown FPS, overload guard, and stats.
+    void OnRealPresented(Clock::time_point ready_at, double gpu_gap_ms, bool generated_shown,
+                         bool generated_made);
 
 private:
     /// `fsr`: with the FSR 3.1 context (DLSS Frame Generation skips all FSR images).
@@ -202,7 +205,9 @@ private:
     VideoCore::UniqueImage depth_image;     ///< R32F, render size (FSR only)
     VideoCore::UniqueImage motion_image;    ///< RG16F, render size (FSR only)
     vk::UniqueImageView hudless_view_unorm, hudless_view_srgb;
+    vk::UniqueImageView hudless_view_unorm_bgra, hudless_view_srgb_bgra;
     vk::UniqueImageView generated_view_unorm, generated_view_srgb;
+    vk::UniqueImageView generated_view_unorm_bgra, generated_view_srgb_bgra;
     vk::UniqueImageView composed_view, depth_view;
     vk::UniqueSampler sampler;
     vk::UniqueDescriptorSetLayout compose_desc_layout, depth_desc_layout;
@@ -217,16 +222,20 @@ private:
     std::atomic<bool> record_failed{false};
 
     // Swap thread.
+    std::mutex queued_mutex;
+    std::deque<u64> queued_ticks; ///< ready_tick of flips queued behind the current one
     std::atomic<int> queued_flips{0};
     std::atomic<s64> paused_until_ns{0};
     Clock::time_point last_real{};
-    double interval_ms = 0.0; ///< smoothed game frame interval
+    double interval_ms = 0.0; ///< smoothed GPU game frame interval
+    double shown_ratio = 1.0; ///< smoothed presented frames per game frame (1.0..2.0)
     double load_avg = 0.0;    ///< hitch-tolerant average of (present cycle / interval)
     u32 over_frames = 0;
     // BB_FRAME_STATS (5 s windows).
     Clock::time_point stats_start{};
     u32 stats_real = 0, stats_shown = 0, stats_dropped_backlog = 0, stats_not_made = 0;
     double stats_cycle_ms = 0.0;
+    double stats_gpu_gap_ms = 0.0;
 };
 
 } // namespace Vulkan
