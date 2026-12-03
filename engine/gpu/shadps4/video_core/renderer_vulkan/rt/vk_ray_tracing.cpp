@@ -3990,6 +3990,10 @@ void RayTracing::AddFog(std::span<const Rt::FxParticle> world_particles) {
     }
 }
 
+// Distant glow draws can be intermittent. Keep a short observation window independent
+// of the tighter streak required to retain a fixture after it goes off screen.
+static constexpr u64 GlowObservationWindow = 12;
+
 void RayTracing::AddGlows(std::span<const Rt::GlowCapture> captures) {
     constexpr float JoinRadius = 0.6f;
     constexpr size_t MaxGlowLamps = 256;
@@ -4088,10 +4092,11 @@ void RayTracing::AddGlows(std::span<const Rt::GlowCapture> captures) {
         }
         if (!lamp->locked) {
             if (lamp->hits > 0 && frame > lamp->seen + 4) {
-                // Gap between flashes (e.g., repeated weapon attacks): restart steady streak.
                 lamp->steady_streak = 0;
-                lamp->hits = 0;
-                lamp->drift = 0.0f;
+                if (frame - lamp->seen > GlowObservationWindow) {
+                    lamp->hits = 0;
+                    lamp->drift = 0.0f;
+                }
             }
             if (lamp->hits > 0) {
                 const float dx = world[0] - lamp->world[0];
@@ -4103,6 +4108,8 @@ void RayTracing::AddGlows(std::span<const Rt::GlowCapture> captures) {
                     ++lamp->steady_streak;
                 } else {
                     lamp->steady_streak = 0;
+                    lamp->hits = 0;
+                    lamp->drift = 0.0f;
                 }
             } else {
                 lamp->steady_streak = 1;
@@ -4114,10 +4121,6 @@ void RayTracing::AddGlows(std::span<const Rt::GlowCapture> captures) {
             }
             lamp->extent += (c.extent_max - lamp->extent) * w;
             ++lamp->hits;
-            if (lamp->hits >= glow_min_hits && lamp->steady_streak >= glow_min_hits &&
-                lamp->drift <= glow_max_drift) {
-                lamp->locked = true;
-            }
         } else {
             // Once locked, the world anchor is frozen permanently so neighbor jitter never
             // drags or blinks off a confirmed static streetlamp.
@@ -4196,14 +4199,8 @@ void RayTracing::AddGlowLights(const Rt::Affine* view) {
         return;
     }
 
-    // Collect non-mobile active game point lights from direct_lights (excluding FillVis-zeroed
-    // ambient fills and mobile enemy torches) so static game lights mark GlowLamp coverage
-    // permanently while patrolling torch enemies never make a streetlamp blink off and back on.
-    struct GamePointRef {
-        std::array<float, 3> world{};
-        bool is_static = false;
-    };
-    std::vector<GamePointRef> game_points;
+    // A fixture needs a fallback again if its covering game light leaves the rendered list.
+    std::vector<std::array<float, 3>> game_points;
     game_points.reserve(direct_lights.size());
     for (size_t i = 0; i < direct_lights.size(); ++i) {
         const Rt::Light& l = direct_lights[i];
@@ -4217,8 +4214,7 @@ void RayTracing::AddGlowLights(const Rt::Affine* view) {
         if (tracked && direct_tracks.list[i].mobile) {
             continue;
         }
-        const bool is_static = tracked && direct_tracks.list[i].frames >= 5;
-        game_points.push_back({l.world, is_static});
+        game_points.push_back(l.world);
     }
 
     const u64 locked_keep = std::max<u64>(glow_keep, 14400);
@@ -4236,10 +4232,23 @@ void RayTracing::AddGlowLights(const Rt::Affine* view) {
     size_t covered_count = 0;
     for (size_t k = 0; k < glow_lamps.size(); ++k) {
         GlowLamp& g = glow_lamps[k];
+        // Light a warm, stationary capture promptly. Only confirmed fixtures may outlive
+        // a short gap in the game's glow draws.
         if (!g.locked) {
-            continue;
+            if (frame - g.seen > GlowObservationWindow || g.hits == 0) {
+                continue;
+            }
+            if (Rt::CarriedFlameAt(direct_tracks.list, light_frame, g.world)) {
+                g.steady_streak = g.hits = 0;
+                g.drift = 0.0f;
+                continue;
+            }
+            if (g.drift > glow_max_drift || g.hits < std::min(glow_min_hits, 4u)) {
+                continue;
+            }
+            g.locked = g.steady_streak >= glow_min_hits;
         }
-        ++locked_count;
+        locked_count += g.locked;
         if (frame - g.seen > locked_keep || !Rt::GlowWarmColor(g.color, glow_warm_max)) {
             continue;
         }
@@ -4267,26 +4276,15 @@ void RayTracing::AddGlowLights(const Rt::Affine* view) {
                 continue;
             }
         }
-        if (d2 <= dist2_max) {
+        if (g.locked && d2 <= dist2_max) {
             halo_spots.push_back(g.world);
         }
-        bool covered = g.covered_by_game;
-        if (!covered) {
-            const float cover_xz = std::max(glow_skip, g.extent + 0.75f);
-            const float cover_y = std::max(glow_skip + 0.75f, g.extent + 1.0f);
-            for (const GamePointRef& gp : game_points) {
-                const float dx = gp.world[0] - g.world[0];
-                const float dy = gp.world[1] - g.world[1];
-                const float dz = gp.world[2] - g.world[2];
-                if (dx * dx + dz * dz <= cover_xz * cover_xz && std::fabs(dy) <= cover_y) {
-                    covered = true;
-                    if (gp.is_static) {
-                        g.covered_by_game = true;
-                    }
-                    break;
-                }
-            }
-        }
+        const float cover_xz = std::max(glow_skip, g.extent + 0.75f);
+        const float cover_y = std::max(glow_skip + 0.75f, g.extent + 1.0f);
+        const bool covered = std::any_of(game_points.begin(), game_points.end(), [&](const auto& p) {
+            const float dx = p[0] - g.world[0], dz = p[2] - g.world[2];
+            return dx * dx + dz * dz <= cover_xz * cover_xz && std::fabs(p[1] - g.world[1]) <= cover_y;
+        });
         if (covered) {
             ++covered_count;
             continue;
@@ -4314,6 +4312,7 @@ void RayTracing::AddGlowLights(const Rt::Affine* view) {
         std::array<float, 3> color{};
         std::array<float, 3> world{};
         float d2 = 0.0f;
+        bool in_view = false;
         s64 kx = 0, kz = 0, ky = 0;
     };
     std::vector<Group> all_groups;
@@ -4353,6 +4352,10 @@ void RayTracing::AddGlowLights(const Rt::Affine* view) {
             if (grp.d2 > dist2_max) {
                 continue;
             }
+            if (light_keep_proj[0] > 0.0f && light_keep_proj[1] > 0.0f) {
+                grp.in_view = Rt::SphereInFrustum(p, glow_radius * glow_range,
+                                                  light_keep_proj[0], light_keep_proj[1]);
+            }
         }
         grp.kx = s64(std::llround(double(grp.world[0]) * 1000.0));
         grp.kz = s64(std::llround(double(grp.world[2]) * 1000.0));
@@ -4360,6 +4363,7 @@ void RayTracing::AddGlowLights(const Rt::Affine* view) {
         groups.push_back(grp);
     }
     std::sort(groups.begin(), groups.end(), [](const Group& a, const Group& b) {
+        if (a.in_view != b.in_view) return a.in_view;
         if (a.d2 != b.d2) return a.d2 < b.d2;
         if (a.kx != b.kx) return a.kx < b.kx;
         if (a.kz != b.kz) return a.kz < b.kz;
@@ -4459,6 +4463,15 @@ void RayTracing::AddFlameLights(const Rt::Affine* view) {
                     spot = &s;
                 }
             }
+            // A carried flame already has a game light. It must not train a second world
+            // light while its owner stands still, even if the particle cluster is steady.
+            if (Rt::CarriedFlameAt(direct_tracks.list, light_frame, world)) {
+                if (spot && !spot->locked) {
+                    spot->steady_streak = spot->hits = 0;
+                    spot->drift = 0.0f;
+                }
+                continue;
+            }
             if (!spot) {
                 if (flame_spots.size() < MaxSpots) {
                     spot = &flame_spots.emplace_back();
@@ -4555,30 +4568,24 @@ void RayTracing::AddFlameLights(const Rt::Affine* view) {
                 continue;
             }
         }
-        bool covered = s.covered_by_game;
-        if (!covered) {
-            for (size_t i = 0; i < direct_lights.size(); ++i) {
-                const Rt::Light& l = direct_lights[i];
-                if (l.kind != Rt::LightKind::Point || l.camera_fixed || l.held || !l.has_world ||
-                    l.color[0] + l.color[1] + l.color[2] <= 0.2f) {
-                    continue;
-                }
-                if (l.shader_name && std::strcmp(l.shader_name, "GlowLamp") == 0) {
-                    continue;
-                }
-                const bool tracked = i < direct_tracks.list.size();
-                if (tracked && direct_tracks.list[i].mobile) {
-                    continue;
-                }
-                const float dx = l.world[0] - s.world[0], dy = l.world[1] - s.world[1],
-                            dz = l.world[2] - s.world[2];
-                if (dx * dx + dz * dz <= CoverDistXZ * CoverDistXZ && std::fabs(dy) <= CoverDistY) {
-                    covered = true;
-                    if (tracked && direct_tracks.list[i].frames >= 5) {
-                        s.covered_by_game = true;
-                    }
-                    break;
-                }
+        bool covered = false;
+        for (size_t i = 0; i < direct_lights.size(); ++i) {
+            const Rt::Light& l = direct_lights[i];
+            if (l.kind != Rt::LightKind::Point || l.camera_fixed || l.held || !l.has_world ||
+                l.color[0] + l.color[1] + l.color[2] <= 0.2f) {
+                continue;
+            }
+            if (l.shader_name && std::strcmp(l.shader_name, "GlowLamp") == 0) {
+                continue;
+            }
+            if (i < direct_tracks.list.size() && direct_tracks.list[i].mobile) {
+                continue;
+            }
+            const float dx = l.world[0] - s.world[0], dy = l.world[1] - s.world[1],
+                        dz = l.world[2] - s.world[2];
+            if (dx * dx + dz * dz <= CoverDistXZ * CoverDistXZ && std::fabs(dy) <= CoverDistY) {
+                covered = true;
+                break;
             }
         }
         if (!covered) {
@@ -7358,6 +7365,11 @@ void RayTracing::ApplyFillVis() {
     fill_vis_off_last = 0;
     fill_vis_cluster_last = 0;
     if (!fill_vis_on || !fill_vis_pipeline || !fill_vis_ring.mapped) {
+        for (Rt::Light& l : pending_lights) {
+            if (Rt::FillVisCandidate(l)) {
+                l.held = Rt::MatchFlameParticles(l, RecentFlames()) == Rt::FlameMatch::Held;
+            }
+        }
         return;
     }
     constexpr size_t MaxEntries = 4096;
@@ -7502,33 +7514,16 @@ void RayTracing::ApplyFillVis() {
         }
         // Loot is drawn with the fire FX shader too, so "near a fire" alone is not a flame.
         const bool flame = Rt::FlameColour(l);
-        bool held = false;
-        bool near_fire_fx = false;
-        const float cam2 = l.position[0] * l.position[0] + l.position[1] * l.position[1] +
-                           l.position[2] * l.position[2];
-        const bool in_held_range = cam2 <= Rt::HeldCameraDistance * Rt::HeldCameraDistance;
-        if (flame) {
-            constexpr float FireFxRadius2 = 2.5f * 2.5f;
-            constexpr float HeldFlameRadius2 = Rt::HeldFlameDistance * Rt::HeldFlameDistance;
-            for (const auto& p : RecentFlames()) {
-                const float dx = p[0] - l.world[0], dy = p[1] - l.world[1], dz = p[2] - l.world[2];
-                const float d2 = dx * dx + dy * dy + dz * dz;
-                if (d2 <= FireFxRadius2) {
-                    near_fire_fx = true;
-                    if (in_held_range && d2 <= HeldFlameRadius2) {
-                        held = true;
-                        break;
-                    }
-                }
-            }
-            if (near_fire_fx) {
-                e.has_flame = true;
-                e.emitter = true;
-            }
+        const auto match = Rt::MatchFlameParticles(l, RecentFlames());
+        const bool held = match == Rt::FlameMatch::Held;
+        const bool near_fire_fx = match != Rt::FlameMatch::None;
+        if (near_fire_fx) {
+            e.has_flame = true;
+            e.emitter = true;
         }
         carried = carried && flame;
         l.held = held;
-        l.emitter = flame && (e.emitter || cluster || carried || held || near_fire_fx);
+        l.emitter = flame && (e.emitter || cluster || carried);
         if (l.emitter && e.applied < 1.0f) {
             e.applied = 1.0f;
         }
@@ -12129,6 +12124,17 @@ void RayTracing::ReportHitch() {
 void RayTracing::FinishFrame(const SceneInputs& inputs) {
     SyncSettings();
     PollHot();
+    if (light_capture && light_frame != frame) {
+        // With no light draws at all, EndLightFrame never merges this frame. Stop the
+        // previous batch lighting the next frame while preserving its stable slot IDs.
+        const size_t tracked = std::min(direct_tracks.list.size(), direct_lights.size());
+        for (size_t i = 0; i < tracked; ++i) {
+            if (Rt::CarriedLightExpired(direct_tracks.list[i], frame, direct_keep)) {
+                direct_lights[i].color = {};
+                direct_lights[i].spec = {};
+            }
+        }
+    }
     const u32 triangles = u32(std::min<u64>(
         [&] {
             u64 total = 0;
