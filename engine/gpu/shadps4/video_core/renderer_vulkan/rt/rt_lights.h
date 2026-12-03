@@ -201,6 +201,7 @@ struct Light {
     // depth test either, for the same reason as a lamp.
     bool wide{};
     bool held{};
+    bool draw_limited{}; // an unconfirmed effect that only emits while its draw is visible
     // A glow lamp (post lamp, no game light) inside its glass: it does not light its own housing
     // (flag 16, Rt::HousingFade in the shaders).
     bool housed{};
@@ -1170,6 +1171,15 @@ struct GlowCapture {
 
 inline bool GlowWarmColor(const std::array<float, 3>& color, float warm_max) {
     return color[0] > 0.0f && color[2] <= warm_max * color[0];
+}
+
+// Glow geometry can be submitted after the lighting pass. Its last draw is
+// usable at the next pass, but only an established fixture may survive a gap.
+inline float ObservedGlowWeight(uint64_t frame, uint64_t seen, uint32_t hits, uint32_t min_hits) {
+    if (frame - seen > 1 || hits < std::min(min_hits, 4u) || hits == 0) {
+        return 0.0f;
+    }
+    return std::min(1.0f, float(hits) / float(std::clamp(min_hits, 1u, 12u)));
 }
 
 // A glow capture is a lamp only once it has been seen enough frames at a steady spot (lamps never
