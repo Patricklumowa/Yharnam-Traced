@@ -119,12 +119,16 @@ void main() {
     }
     const vec3 albedo =
         (Flags() & FlagAlbedo) != 0u ? texelFetch(albedo_tex, pixel, 0).rgb : vec3(0.5);
-    const vec3 spec = (Flags() & FlagG3) != 0u ? texelFetch(g3_tex, pixel, 0).rgb : vec3(0.04);
-    float roughness = 0.5;
+    // Both material targets are bound only as RGBA8 UNORM. Decode them the
+    // same way as the ordinary reflection material in rt_gi.comp.
+    vec3 spec = vec3(0.04);
+    if ((Flags() & FlagG3) != 0u) {
+        const vec3 encoded = texelFetch(g3_tex, pixel, 0).rgb;
+        spec = encoded * encoded;
+    }
+    float roughness = 1.0;
     if ((Flags() & FlagG1) != 0u) {
-        const float e = exp2(13.0 * texelFetch(g1_tex, pixel, 0).x);
-        const float sp = max(1.0, e / (0.01 * e + 1.0));
-        roughness = clamp(sqrt(2.0 / (sp + 2.0)), 0.02, 1.0);
+        roughness = 1.0 - texelFetch(g1_tex, pixel, 0).x;
     }
     const vec3 n = SurfaceNormal(pixel, p);
     imageStore(diffuse_img, pixel, vec4(albedo, 1.0));
