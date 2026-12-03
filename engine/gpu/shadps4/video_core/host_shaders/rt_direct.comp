@@ -2533,6 +2533,8 @@ void main() {
             }
         }
         const float cut = max(0.002, RayCutoff * w_max);
+        // All three contributions are accumulated below, even when their shadow ray is skipped.
+        const uvec3 selected = uvec3(p0_id, p1_id, p2_id);
         uint traced = 0u;
         if (p0_id != NoLight) {
             const vec2 a = unpackHalf2x16(p0_l.x), b = unpackHalf2x16(p0_l.y), c = unpackHalf2x16(p0_l.z);
@@ -2585,7 +2587,7 @@ void main() {
         if (n_shadowed > 3u) {
             for (uint t = 0u; t < tile_lights; ++t) {
                 const uint lid = tile_list[t];
-                if (lid == p0_id || lid == p1_id || lid == p2_id || LightUnshadowed(lid)) {
+                if (any(equal(uvec3(lid), selected)) || LightUnshadowed(lid)) {
                     continue;
                 }
                 vec3 ld, ls;
