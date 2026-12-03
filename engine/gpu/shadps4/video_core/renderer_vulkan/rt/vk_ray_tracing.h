@@ -293,6 +293,9 @@ public:
     [[nodiscard]] bool RayReconstructionWanted() const noexcept {
         return enabled && toggles.rr;
     }
+    void NoteRayReconstruction(bool evaluated) noexcept {
+        rr_evaluated_frame = evaluated ? frame : ~0ull;
+    }
     [[nodiscard]] RrSource RayReconstructionSource() const noexcept {
         return {std::span<const VideoCore::ImageId>{gbuffer_targets.data(), gbuffer_count},
                 normal_source,
@@ -783,7 +786,7 @@ private:
     bool light_keep_scene = true;
     u64 light_keep_scene_frames = 0;
     float light_keep_cam_gap = 0.0f;
-    void SetLightKeepCamera(const SceneInputs& inputs) noexcept;
+    void PrepareSceneLights(const SceneInputs& inputs);
     u64 pool_full_draws = 0;
     u64 retired_bytes = 0;
     u64 scratch_alignment = 256;
@@ -969,6 +972,8 @@ private:
     u32 gi_debug = 0;
     u32 gi_max_history = 16;
     u32 gi_denoise = 2;
+    u32 rr_gi_denoise = 2;
+    u64 rr_evaluated_frame = ~0ull;
     float gi_debug_threshold = 0.0f;
     float gi_strength = 1.0f;
     float gi_fill_sky = 1.0f;
@@ -1105,6 +1110,7 @@ private:
     std::FILE* light_dump = nullptr;
     u64 light_dump_frames = 0;
     u64 light_frame = ~0ull;
+    u64 prepared_light_frame = ~0ull;
     const Rt::LightShader* light_draw_shader = nullptr;
     std::vector<LightDrawRecord> light_draws;
     Rt::LightDedup light_dedup;
