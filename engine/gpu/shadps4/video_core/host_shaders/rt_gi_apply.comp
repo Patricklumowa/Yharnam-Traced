@@ -76,7 +76,7 @@ vec3 WorldDir(vec3 v) {
     return view_rows[0].xyz * v.x + view_rows[1].xyz * v.y + view_rows[2].xyz * v.z;
 }
 
-void FogFactors(ivec2 pixel, out float t, out vec3 k) {
+void FogFactors(ivec2 pixel, vec3 view_p, out float t, out vec3 k) {
     t = 1.0;
     k = vec3(0.0);
     const uint count = bounce_cfg.z;
@@ -92,8 +92,7 @@ void FogFactors(ivec2 pixel, out float t, out vec3 k) {
     if (base + 5u >= count) {
         return;
     }
-    const float depth = texelFetch(depth_tex, pixel, 0).x;
-    const vec3 o = WorldDir(PixelToView(vec2(pixel), depth));
+    const vec3 o = WorldDir(view_p);
     if (!Finite(o)) {
         return;
     }
@@ -121,13 +120,11 @@ vec3 ViewPos(ivec2 p) {
     return PixelToView(vec2(p), texelFetch(depth_tex, p, 0).x);
 }
 
-vec3 SpatialGi(ivec2 pixel, vec4 centre) {
+vec3 SpatialGi(ivec2 pixel, float depth, vec3 p, vec4 centre) {
     const ivec2 size_i = ivec2(size);
-    const float depth = texelFetch(depth_tex, pixel, 0).x;
     if (denoise == 0u || depth >= 1.0) {
         return centre.rgb;
     }
-    const vec3 p = PixelToView(vec2(pixel), depth);
     const ivec2 rx = ivec2(min(pixel.x + 1, size_i.x - 1), pixel.y);
     const ivec2 lx = ivec2(max(pixel.x - 1, 0), pixel.y);
     const ivec2 dy = ivec2(pixel.x, min(pixel.y + 1, size_i.y - 1));
@@ -166,12 +163,16 @@ vec3 SpatialGi(ivec2 pixel, vec4 centre) {
         if (qd >= 1.0) {
             continue;
         }
+        const float off_plane = dot(n, PixelToView(vec2(q), qd) - p) * inv_plane_tol;
+        const float op2 = off_plane * off_plane;
+        if (op2 > 9.0) {
+            continue;
+        }
         const vec4 h = texelFetch(history_tex, q, 0);
         if (!Finite(h.rgb)) {
             continue;
         }
-        const float off_plane = dot(n, PixelToView(vec2(q), qd) - p) * inv_plane_tol;
-        const float w = gweights[k] * exp(-off_plane * off_plane);
+        const float w = gweights[k] * exp(-op2);
         sum += w * max(h.rgb, vec3(0.0));
         wsum += w;
     }
@@ -184,13 +185,12 @@ vec3 SpatialGi(ivec2 pixel, vec4 centre) {
 // intensity carries the light's flicker, so the halo flickers with it.
 const vec3 HALO_TINT = vec3(1.0, 0.5, 0.22);
 
-vec3 HaloGlow(ivec2 pixel) {
+vec3 HaloGlow(ivec2 pixel, float depth, vec3 view_p) {
     if (halo_count == 0u) {
         return vec3(0.0);
     }
-    const float depth = texelFetch(depth_tex, pixel, 0).x;
     const bool sky = !(depth < 1.0);
-    const vec3 v = PixelToView(vec2(pixel), sky ? 0.5 : depth);
+    const vec3 v = sky ? PixelToView(vec2(pixel), 0.5) : view_p;
     const float len = length(v);
     if (!(len > 1e-6) || !Finite(v)) {
         return vec3(0.0);
@@ -255,17 +255,20 @@ void main() {
         // -(2 + under) marks a decal under water (rt_gi.comp): its under is the rest.
         keep = isnan(k) ? 1.0 : clamp(k < -1.5 ? -k - 2.0 : abs(k), 0.0, 1.0);
     }
+    const float center_depth = texelFetch(depth_tex, pixel, 0).x;
+    const vec3 center_view = PixelToView(vec2(pixel), center_depth);
     float fog_t;
     vec3 fog_k;
-    FogFactors(pixel, fog_t, fog_k);
+    FogFactors(pixel, center_view, fog_t, fog_k);
     vec3 result = current.rgb;
     if (mode == 0u) {
-        vec3 gi = SpatialGi(pixel, history);
+        vec3 gi = SpatialGi(pixel, center_depth, center_view, history);
         if (!Finite(gi)) {
             gi = vec3(0.0);
         }
         const vec3 add = albedo * max(gi, vec3(0.0)) * (strength * keep);
-        result = min(current.rgb + add * fog_t + dot(add, FogLuma) * fog_k + HaloGlow(pixel),
+        result = min(current.rgb + add * fog_t + dot(add, FogLuma) * fog_k +
+                         HaloGlow(pixel, center_depth, center_view),
                      vec3(65504.0));
     } else if (mode == 1u) {
         result = raw.rgb;
