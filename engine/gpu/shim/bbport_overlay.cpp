@@ -86,6 +86,7 @@ namespace {
 
 std::mutex imgui_mutex;
 bool initialized = false;
+bool dedicated_present_queue = false;
 std::atomic<bool> menu_open{false};
 bool l3_down = false, r3_down = false;
 bool dirty = false;
@@ -1386,8 +1387,9 @@ void CheatsSection() {
                                          "Silence. Выкл. возвращает флаги как были."));
     }
     if (const char* label = Item("Firearm range", "Дальность огнестрела")) {
-        static const char* const ranges[] = {"Off", "150%", "200%", "300%"};
-        const char* const names[] = {BbSettings::MenuText(ranges[0], "Выкл."), ranges[1], ranges[2], ranges[3]};
+        static const char* const ranges[] = {"Off", "150%", "200%", "300%", "500%", "750%", "1000%"};
+        const char* const names[] = {BbSettings::MenuText(ranges[0], "Выкл."), ranges[1], ranges[2], ranges[3],
+                                     ranges[4], ranges[5], ranges[6]};
         CheatLevels(label, s.cheat_gun_range, BbSettings::CheatGunRanges, names, BbEngine::Cheats::GunRange,
                     BbSettings::MenuText(
                         "Bullets of the pistols, rifles, blunderbusses, cannons, Gatling Gun and the trick "
@@ -2866,16 +2868,44 @@ void FpsCounter() {
     const auto& s = BbSettings::Get();
     char text[128];
     int n = 0;
+    const int fg_mode = s.frame_gen.load(std::memory_order_relaxed);
+    const bool fg_on = s.frame_gen_active.load(std::memory_order_relaxed);
+    const float measured_fps = frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f;
+    const float fg_shown_fps = s.frame_gen_shown_fps.load(std::memory_order_relaxed);
+    const float fg_game_fps = s.frame_gen_game_fps.load(std::memory_order_relaxed);
+    // DLSS-G injects generated frames inside Streamline's vkQueuePresentKHR (BbOverlay::Render
+    // only runs once per real game frame), so display Streamline's actual shown FPS.
+    // FSR 3.1 runs BbOverlay::Render on every GPU-paced generated and real present, so
+    // measured_fps IS the actual presented FPS.
+    const bool use_dlss_shown = fg_on && fg_mode == BbSettings::FrameGenDlss && fg_shown_fps > 0.0f;
+    const float display_fps = use_dlss_shown ? fg_shown_fps : measured_fps;
+    const float display_ms =
+        use_dlss_shown && fg_shown_fps > 0.0f ? 1000.0f / fg_shown_fps : frame_ms_avg;
     if (s.show_fps_rate) {
-        n += std::snprintf(text + n, sizeof(text) - n, "%.0f FPS",
-                           frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f);
-        if (s.frame_gen_active) {
-            n += std::snprintf(text + n, sizeof(text) - n, " (game %.0f, frame gen 2x)",
-                               s.frame_gen_game_fps.load());
+        n += std::snprintf(text + n, sizeof(text) - n, "%.0f FPS", display_fps);
+        if (fg_on && fg_game_fps > 0.0f) {
+            if (fg_mode == BbSettings::FrameGenDlss) {
+                const int mult = std::clamp(s.frame_gen_multiplier.load(std::memory_order_relaxed), 2,
+                                            BbSettings::FrameGenFramesMax + 1);
+                const bool dyn = s.frame_gen_dynamic.load(std::memory_order_relaxed) &&
+                                 s.dlss_fg_dynamic_supported.load(std::memory_order_relaxed) &&
+                                 s.frame_gen_frames.load(std::memory_order_relaxed) > 1;
+                if (dyn) {
+                    const float actual = std::max(display_fps / fg_game_fps, 1.0f);
+                    n += std::snprintf(text + n, sizeof(text) - n, " (game %.0f, frame gen %.1fx)",
+                                       fg_game_fps, actual);
+                } else {
+                    n += std::snprintf(text + n, sizeof(text) - n, " (game %.0f, frame gen %dx)",
+                                       fg_game_fps, mult);
+                }
+            } else if (fg_shown_fps > fg_game_fps * 1.15f) {
+                n += std::snprintf(text + n, sizeof(text) - n, " (game %.0f, frame gen 2x)",
+                                   fg_game_fps);
+            }
         }
     }
     if (s.show_fps_frame_time) {
-        n += std::snprintf(text + n, sizeof(text) - n, "%s%.1f ms", n ? "  " : "", frame_ms_avg);
+        n += std::snprintf(text + n, sizeof(text) - n, "%s%.1f ms", n ? "  " : "", display_ms);
     }
     if (s.show_fps_upscaler) {
         n += std::snprintf(text + n, sizeof(text) - n, "%s%s", n ? "  " : "",
@@ -3035,8 +3065,9 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
     info.Instance = vk_instance;
     info.PhysicalDevice = instance.GetPhysicalDevice();
     info.Device = instance.GetDevice();
-    info.QueueFamily = instance.GetGraphicsQueueFamilyIndex();
-    info.Queue = instance.GetGraphicsQueue();
+    dedicated_present_queue = instance.HasDedicatedPresentQueue();
+    info.QueueFamily = instance.GetPresentQueueFamilyIndex();
+    info.Queue = instance.GetPresentQueue();
     info.DescriptorPoolSize = 16;
     info.MinImageCount = std::max(image_count, 2u);
     info.ImageCount = std::max(image_count, 2u);
@@ -3403,7 +3434,8 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
         .pColorAttachments = &attachment,
     });
     {
-        std::scoped_lock submit_lock{Vulkan::Scheduler::submit_mutex};
+        std::scoped_lock queue_lock{dedicated_present_queue ? Vulkan::Scheduler::present_mutex
+                                                            : Vulkan::Scheduler::submit_mutex};
         ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmdbuf);
     }
     cmdbuf.endRendering();
