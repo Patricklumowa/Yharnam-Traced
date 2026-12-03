@@ -398,14 +398,13 @@ void main() {
     if (pixel.x >= int(size.x) || pixel.y >= int(size.y)) {
         return;
     }
-    const float depth = DepthAt(pixel);
     const vec4 recv = texelFetch(in_recv_tex, pixel, 0);
     const vec3 n = recv.xyz;
-    if (!DepthValid(depth) || dot(n, n) < 0.5) {
+    if (!(recv.w > 0.0) || dot(n, n) < 0.5) {
         Store(pixel, Empty(), vec3(0.0), 0.0);
         return;
     }
-    const vec3 p = PixelToView(vec2(pixel), depth);
+    const vec3 p = PixelZToView(vec2(pixel), recv.w);
     uint state = Hash(uint(pixel.x) * 1973u + uint(pixel.y) * 9277u + Frame() * 26699u +
                       Pass() * 7919u + 4099u);
     Reservoir center = LoadIn(pixel);
@@ -475,14 +474,13 @@ void main() {
     if (pixel.x >= int(size.x) || pixel.y >= int(size.y)) {
         return;
     }
-    const float depth = DepthAt(pixel);
     const vec4 recv = texelFetch(init_recv_tex, pixel, 0);
     const vec3 n = recv.xyz;
-    if (!DepthValid(depth) || dot(n, n) < 0.5) {
+    if (!(recv.w > 0.0) || dot(n, n) < 0.5) {
         Store(pixel, Empty(), vec3(0.0), 0.0);
         return;
     }
-    const vec3 p = PixelToView(vec2(pixel), depth);
+    const vec3 p = PixelZToView(vec2(pixel), recv.w);
     uint state = Hash(uint(pixel.x) * 1973u + uint(pixel.y) * 9277u + Frame() * 26699u + 1033u);
     Reservoir r = Empty();
     const Reservoir init = LoadInit(pixel);
