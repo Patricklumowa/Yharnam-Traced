@@ -398,7 +398,7 @@ bool DlssGuides::Record(vk::CommandBuffer cmdbuf, const RayTracing::RrSource& so
                     "specular %s\n",
                     depth.width, depth.height, flags & FlagAlbedo ? "G-buffer" : "grey",
                     flags & FlagNormal ? "G-buffer" : "depth",
-                    flags & FlagG1 ? "G-buffer 1" : "0.5", flags & FlagG3 ? "G-buffer 3" : "0.04");
+                    flags & FlagG1 ? "G-buffer 1" : "1.0", flags & FlagG3 ? "G-buffer 3" : "0.04");
     }
 
     const auto all = vk::PipelineStageFlagBits2::eAllCommands;
