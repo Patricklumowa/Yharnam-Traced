@@ -1439,7 +1439,6 @@ private:
         float drift = 0.0f;  // running mean distance of a capture from the average (m)
         float extent = 0.0f; // running mean component radius (m)
         bool locked = false;
-        bool covered_by_game = false;
     };
     std::vector<u64> glow_ps;
     std::vector<GlowLamp> glow_lamps;
@@ -1475,7 +1474,6 @@ private:
         u32 missing_in_view = 0;
         float drift = 0.0f;
         bool locked = false;
-        bool covered_by_game = false;
     };
     std::vector<FlameSpot> flame_spots;
     u32 flame_added_last = 0;
