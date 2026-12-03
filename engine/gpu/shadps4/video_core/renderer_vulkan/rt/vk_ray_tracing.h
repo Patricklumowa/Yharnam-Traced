@@ -524,7 +524,8 @@ private:
     // The direct pass's moon set vote, written into a params word (defaults to GiParams.sharc.w).
     void RecordWorldSet(vk::ImageView depth_view, vk::ImageView g3_view,
                         const vk::DescriptorBufferInfo& sets, u32 set_count, u32 width, u32 height,
-                        vk::Buffer params, u64 params_offset, u32 word = ~0u, u32 slot_bytes = 0);
+                        vk::Buffer params, u64 params_offset, u32 word = ~0u, u32 slot_bytes = 0,
+                        bool ignore_gi_knob = false);
     void RecordMoonDir(vk::CommandBuffer cmdbuf, u64 sets_offset, u32 sets_bytes);
     void LogSetSource(const char* pass, const GpuSets& s, u32 sets, u32 lights);
     void ApplySetReadback();
@@ -1091,7 +1092,7 @@ private:
     bool gi_rt_ser = false;
     vk::UniqueDescriptorSetLayout restir_gi_rt_layout;
     vk::UniquePipelineLayout restir_gi_rt_pipeline_layout;
-    std::array<vk::UniquePipeline, 3> restir_gi_rt_pipelines;
+    std::array<vk::UniquePipeline, 4> restir_gi_rt_pipelines;
     DeviceBuffer gi_sbt_buffer;
     u8* gi_sbt_mapped = nullptr;
     Rt::GiSbtLayout gi_sbt{};
@@ -1379,6 +1380,7 @@ private:
     bool portal_on = true;
     std::vector<u64> portal_ps;
     u32 portal_instances = 0;
+    u32 glass_instances = 0;
     // Water draws in this frame's TLAS (sheets, G-buffer puddle floors): each kind's per-pixel
     // probe ray runs only while some are drawn (forest: reflect 3.0 -> 1.7 ms without them).
     u32 water_sheets = 0;
