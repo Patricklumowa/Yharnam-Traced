@@ -4,8 +4,15 @@
 
 layout(local_size_x = 64) in;
 
+// Matches the eight uints written by rt_gi.comp, grouped for aligned stores.
+struct SharcEntry {
+    uvec2 key_stamp;
+    uvec2 sum_rg;
+    uvec4 sum_b_count_history; // blue sum, count, packed RG, packed blue/weight
+};
+
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer SharcGrid {
-    uint words[];
+    SharcEntry entries[];
 };
 
 layout(push_constant) uniform SharcPush {
@@ -14,7 +21,6 @@ layout(push_constant) uniform SharcPush {
     uint frame;
 } push;
 
-const uint SharcEntryWords = 8u;
 const uint SharcScale = 4096u;
 const uint SharcFrameCap = 256u;
 const float SharcMaxWeight = 32.0;
@@ -26,23 +32,22 @@ void main() {
         return;
     }
     SharcGrid g = SharcGrid(push.grid);
-    const uint base = slot * SharcEntryWords;
-    if (g.words[base] == 0u) {
+    const uvec2 key_stamp = g.entries[slot].key_stamp;
+    if (key_stamp.x == 0u) {
         return;
     }
-    if (push.frame - g.words[base + 1u] > SharcStaleFrames) {
-        for (uint i = 0u; i < SharcEntryWords; ++i) {
-            g.words[base + i] = 0u;
-        }
+    if (push.frame - key_stamp.y > SharcStaleFrames) {
+        g.entries[slot] = SharcEntry(uvec2(0u), uvec2(0u), uvec4(0u));
         return;
     }
-    const uint n = min(g.words[base + 5u], SharcFrameCap);
+    const uvec4 tail = g.entries[slot].sum_b_count_history;
+    const uint n = min(tail.y, SharcFrameCap);
     if (n == 0u) {
         return;
     }
-    const vec3 sum = vec3(g.words[base + 2u], g.words[base + 3u], g.words[base + 4u]);
-    const vec2 rg = unpackHalf2x16(g.words[base + 6u]);
-    const vec2 bw = unpackHalf2x16(g.words[base + 7u]);
+    const vec3 sum = vec3(g.entries[slot].sum_rg, tail.x);
+    const vec2 rg = unpackHalf2x16(tail.z);
+    const vec2 bw = unpackHalf2x16(tail.w);
     vec3 old = vec3(rg, bw.x);
     float weight = bw.y;
     if (any(isnan(old)) || any(isinf(old)) || isnan(weight) || weight < 0.0) {
@@ -53,10 +58,7 @@ void main() {
     const float alpha = min(float(n) / min(total, SharcMaxWeight), 1.0);
     const vec3 mean = sum / (float(n) * float(SharcScale));
     const vec3 resolved = old + (mean - old) * alpha;
-    g.words[base + 6u] = packHalf2x16(resolved.rg);
-    g.words[base + 7u] = packHalf2x16(vec2(resolved.b, min(total, SharcMaxWeight)));
-    g.words[base + 2u] = 0u;
-    g.words[base + 3u] = 0u;
-    g.words[base + 4u] = 0u;
-    g.words[base + 5u] = 0u;
+    g.entries[slot].sum_rg = uvec2(0u);
+    g.entries[slot].sum_b_count_history = uvec4(
+        0u, 0u, packHalf2x16(resolved.rg), packHalf2x16(vec2(resolved.b, min(total, SharcMaxWeight))));
 }
