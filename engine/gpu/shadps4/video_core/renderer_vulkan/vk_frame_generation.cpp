@@ -42,6 +42,7 @@ struct ComposePush {
     u32 apply_pp;
     u32 hdr;
     u32 srgb_input;
+    u32 srgb_views;
 };
 
 bool FrameStats() {
@@ -372,7 +373,11 @@ void FrameGenerator::Idle(const char* reason) {
     }
     running = false;
     idle_reason = reason;
-    BbSettings::Get().frame_gen_active.store(false, std::memory_order_relaxed);
+    auto& s = BbSettings::Get();
+    s.frame_gen_active.store(false, std::memory_order_relaxed);
+    if (s.frame_gen.load(std::memory_order_relaxed) != BbSettings::FrameGenDlss) {
+        s.frame_gen_shown_fps.store(0.0f, std::memory_order_relaxed);
+    }
 }
 
 std::optional<FrameGenerator::Job> FrameGenerator::Prepare(vk::Extent2D display,
@@ -392,7 +397,10 @@ std::optional<FrameGenerator::Job> FrameGenerator::Prepare(vk::Extent2D display,
         if (setting == BbSettings::FrameGenOff) {
             running = false;
             idle_reason = nullptr;
-            BbSettings::Get().frame_gen_active.store(false, std::memory_order_relaxed);
+            auto& s = BbSettings::Get();
+            s.frame_gen_active.store(false, std::memory_order_relaxed);
+            s.frame_gen_shown_fps.store(0.0f, std::memory_order_relaxed);
+            s.frame_gen_game_fps.store(0.0f, std::memory_order_relaxed);
         }
     }
     if (record_failed.exchange(false) && !failed) {
@@ -659,16 +667,25 @@ bool FrameGenerator::Record(vk::CommandBuffer cmdbuf, const Job& job, vk::ImageV
 
     const bool srgb = job.view_format == vk::Format::eR8G8B8A8Srgb ||
                       job.view_format == vk::Format::eB8G8R8A8Srgb;
+    const bool bgra = job.view_format == vk::Format::eB8G8R8A8Unorm ||
+                      job.view_format == vk::Format::eB8G8R8A8Srgb;
     const vk::DescriptorImageInfo real_info{.sampler = *sampler,
                                             .imageView = real,
                                             .imageLayout = Layout::eShaderReadOnlyOptimal};
+    // bbport: when the game's display buffer is A8R8G8B8 (BGRA, as in Bloodborne), the raw
+    // HUD-less copy from ui_image and FSR 3.1's generated output hold [B,G,R,A] bytes in an
+    // RGBA8 image while `real` is viewed as BGRA8 (hardware-swizzled to RGB). Swizzling
+    // hudless_tex and generated_tex to {B,G,R,A} aligns their channels bit-for-bit with `real`
+    // so frame_gen_compose.comp never treats R!=B scene pixels as UI and preserves true colors.
     const vk::DescriptorImageInfo hudless_info{
         .sampler = *sampler,
-        .imageView = srgb ? *hudless_view_srgb : *hudless_view_unorm,
+        .imageView = bgra ? (srgb ? *hudless_view_srgb_bgra : *hudless_view_unorm_bgra)
+                          : (srgb ? *hudless_view_srgb : *hudless_view_unorm),
         .imageLayout = Layout::eGeneral};
     const vk::DescriptorImageInfo generated_info{
         .sampler = *sampler,
-        .imageView = srgb ? *generated_view_srgb : *generated_view_unorm,
+        .imageView = bgra ? (srgb ? *generated_view_srgb_bgra : *generated_view_unorm_bgra)
+                          : (srgb ? *generated_view_srgb : *generated_view_unorm),
         .imageLayout = Layout::eGeneral};
     const vk::DescriptorImageInfo out_info{.imageView = dst_view,
                                            .imageLayout = Layout::eGeneral};
@@ -691,11 +708,12 @@ bool FrameGenerator::Record(vk::CommandBuffer cmdbuf, const Job& job, vk::ImageV
          .pImageInfo = &out_info},
     }};
     const ComposePush push{
-        .threshold = srgb ? UiThreshold * 0.25f : UiThreshold,
+        .threshold = UiThreshold,
         .gamma_val = pp.gamma,
         .apply_pp = use_direct ? 1u : 0u,
         .hdr = pp.hdr,
         .srgb_input = pp.srgb_input,
+        .srgb_views = srgb ? 1u : 0u,
     };
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *compose_pipeline);
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *compose_pipeline_layout, 0,
@@ -789,8 +807,12 @@ void FrameGenerator::DestroyResources() {
     in_flight.clear();
     hudless_view_unorm.reset();
     hudless_view_srgb.reset();
+    hudless_view_unorm_bgra.reset();
+    hudless_view_srgb_bgra.reset();
     generated_view_unorm.reset();
     generated_view_srgb.reset();
+    generated_view_unorm_bgra.reset();
+    generated_view_srgb_bgra.reset();
     composed_view.reset();
     depth_view.reset();
     hudless_image = VideoCore::UniqueImage();
@@ -842,15 +864,20 @@ bool FrameGenerator::EnsureResources(u32 w, u32 h, u32 rw, u32 rh, bool fsr) {
         });
     };
     const auto view = [&](const VideoCore::UniqueImage& source, vk::Format format,
-                          bool sampled_only) {
+                          bool sampled_only,
+                          vk::ComponentMapping components = {}) {
         const vk::ImageViewUsageCreateInfo usage{.usage = vk::ImageUsageFlagBits::eSampled};
         return Check(device.createImageViewUnique({
             .pNext = sampled_only ? &usage : nullptr,
             .image = vk::Image(source),
             .viewType = vk::ImageViewType::e2D,
             .format = format,
+            .components = components,
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}}));
     };
+    const vk::ComponentMapping bgra_swizzle{
+        vk::ComponentSwizzle::eB, vk::ComponentSwizzle::eG,
+        vk::ComponentSwizzle::eR, vk::ComponentSwizzle::eA};
     image(hudless_image, vk::Format::eR8G8B8A8Unorm, w, h, ColorUsage, true);
     image(generated_image, vk::Format::eR8G8B8A8Unorm, w, h, ColorUsage, true);
     if (!direct_compose) {
@@ -864,8 +891,13 @@ bool FrameGenerator::EnsureResources(u32 w, u32 h, u32 rw, u32 rh, bool fsr) {
           vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst, false);
     hudless_view_unorm = view(hudless_image, vk::Format::eR8G8B8A8Unorm, true);
     hudless_view_srgb = view(hudless_image, vk::Format::eR8G8B8A8Srgb, true);
+    hudless_view_unorm_bgra = view(hudless_image, vk::Format::eR8G8B8A8Unorm, true, bgra_swizzle);
+    hudless_view_srgb_bgra = view(hudless_image, vk::Format::eR8G8B8A8Srgb, true, bgra_swizzle);
     generated_view_unorm = view(generated_image, vk::Format::eR8G8B8A8Unorm, true);
     generated_view_srgb = view(generated_image, vk::Format::eR8G8B8A8Srgb, true);
+    generated_view_unorm_bgra =
+        view(generated_image, vk::Format::eR8G8B8A8Unorm, true, bgra_swizzle);
+    generated_view_srgb_bgra = view(generated_image, vk::Format::eR8G8B8A8Srgb, true, bgra_swizzle);
     depth_view = view(depth_image, vk::Format::eR32Sfloat, false);
 
     // Match maxRenderWidth/Height to the actual render resolution (EnsureResources recreates on
@@ -942,37 +974,81 @@ void FrameGenerator::ToGeneral() {
     });
 }
 
-bool FrameGenerator::ShouldPresentGenerated() {
-    if (queued_flips.load(std::memory_order_relaxed) > 0) {
+void FrameGenerator::NoteFlipQueued(int delta, u64 ready_tick) {
+    queued_flips.fetch_add(delta, std::memory_order_relaxed);
+    std::scoped_lock lock{queued_mutex};
+    if (delta > 0) {
+        queued_ticks.push_back(ready_tick);
+    } else if (delta < 0 && !queued_ticks.empty()) {
+        if (ready_tick != 0 && queued_ticks.front() != ready_tick) {
+            if (const auto it = std::ranges::find(queued_ticks, ready_tick);
+                it != queued_ticks.end()) {
+                queued_ticks.erase(it);
+                return;
+            }
+        }
+        queued_ticks.pop_front();
+    }
+}
+
+bool FrameGenerator::ShouldPresentGenerated(vk::Semaphore draw_semaphore) {
+    size_t pending = 0;
+    u64 next_tick = 0;
+    {
+        std::scoped_lock lock{queued_mutex};
+        pending = queued_ticks.size();
+        if (pending > 0) {
+            next_tick = queued_ticks.front();
+        }
+    }
+    if (pending >= 2) {
         ++stats_dropped_backlog;
         return false;
+    }
+    if (pending == 1 && next_tick != 0 && draw_semaphore) {
+        const auto [res, completed] = instance.GetDevice().getSemaphoreCounterValue(draw_semaphore);
+        if (res == vk::Result::eSuccess && completed >= next_tick) {
+            ++stats_dropped_backlog;
+            return false;
+        }
     }
     return true;
 }
 
-void FrameGenerator::WaitForRealSlot(Clock::time_point shown) {
+void FrameGenerator::WaitForRealSlot(Clock::time_point ready_at, Clock::time_point gen_gpu_done) {
     if (interval_ms <= 0.0) {
         return;
     }
+    const double clamped_ms = std::min(interval_ms, 50.0);
     const auto half = std::chrono::duration_cast<Clock::duration>(
-        std::chrono::duration<double, std::milli>(std::min(interval_ms, 50.0) * 0.5));
-    const auto deadline = shown + half;
+        std::chrono::duration<double, std::milli>(clamped_ms * 0.5));
+    const auto min_gap = std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double, std::milli>(clamped_ms * 0.425));
+    const auto max_slot = std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double, std::milli>(clamped_ms * 0.72));
+    // Target the exact half-frame midpoint after GPU completion of the game frame, while ensuring
+    // at least min_gap after generated->present_done actually reached WSI so Mailbox/Immediate
+    // never overwrites the generated frame before scanout.
+    const auto deadline = std::min(ready_at + max_slot, std::max(ready_at + half, gen_gpu_done + min_gap));
     LanternPacing::WaitUntil(deadline, true);
 }
 
-void FrameGenerator::OnRealPresented(Clock::time_point start, bool generated_shown,
-                                     bool generated_made) {
+void FrameGenerator::OnRealPresented(Clock::time_point ready_at, double gpu_gap_ms,
+                                     bool generated_shown, bool generated_made) {
     const auto now = Clock::now();
     if (last_real != Clock::time_point{}) {
-        const double dt = std::chrono::duration<double, std::milli>(start - last_real).count();
+        const double dt = std::chrono::duration<double, std::milli>(ready_at - last_real).count();
         if (dt > 1.0 && dt < 100.0) {
             interval_ms = interval_ms > 0.0 ? interval_ms * 0.9 + dt * 0.1 : dt;
         }
     }
-    last_real = start;
+    last_real = ready_at;
+    shown_ratio = shown_ratio * 0.9 + (generated_shown ? 2.0 : 1.0) * 0.1;
     if (interval_ms > 0.0) {
-        BbSettings::Get().frame_gen_game_fps.store(float(1000.0 / interval_ms),
-                                                   std::memory_order_relaxed);
+        auto& s = BbSettings::Get();
+        const float game_fps = float(1000.0 / interval_ms);
+        s.frame_gen_game_fps.store(game_fps, std::memory_order_relaxed);
+        s.frame_gen_shown_fps.store(game_fps * float(shown_ratio), std::memory_order_relaxed);
     }
     ++stats_real;
     if (!generated_made) {
@@ -980,8 +1056,9 @@ void FrameGenerator::OnRealPresented(Clock::time_point start, bool generated_sho
     }
     if (generated_shown && interval_ms > 0.0) {
         ++stats_shown;
-        const double cycle = std::chrono::duration<double, std::milli>(now - start).count();
+        const double cycle = std::chrono::duration<double, std::milli>(now - ready_at).count();
         stats_cycle_ms += cycle;
+        stats_gpu_gap_ms += gpu_gap_ms;
         load_avg = load_avg * 0.9 + std::min(cycle / interval_ms, 2.0) * 0.1;
         over_frames = load_avg > 1.15 ? over_frames + 1 : 0;
         if (over_frames >= 30) {
@@ -1007,10 +1084,11 @@ void FrameGenerator::OnRealPresented(Clock::time_point start, bool generated_sho
     const double window = std::chrono::duration<double>(now - stats_start).count();
     if (window >= 5.0) {
         std::printf("Frame generation: %.1f s: game %.1f FPS, shown %.1f FPS, %u generated shown, "
-                    "dropped %u (next frame queued), %u real frames without one; present cycle "
-                    "%.2f ms of %.2f ms, load %.2f; VRAM %llu MiB in use\n",
+                    "dropped %u (next frame queued), %u real frames without one; gen->real GPU gap "
+                    "%.2f ms, present cycle %.2f ms of %.2f ms, load %.2f; VRAM %llu MiB in use\n",
                     window, stats_real / window, (stats_real + stats_shown) / window, stats_shown,
                     stats_dropped_backlog, stats_not_made,
+                    stats_shown ? stats_gpu_gap_ms / stats_shown : 0.0,
                     stats_shown ? stats_cycle_ms / stats_shown : 0.0, interval_ms, load_avg,
                     static_cast<unsigned long long>(
                         instance.CanReportMemoryUsage() ? instance.GetDeviceMemoryUsage() >> 20
@@ -1019,6 +1097,7 @@ void FrameGenerator::OnRealPresented(Clock::time_point start, bool generated_sho
         stats_start = now;
         stats_real = stats_shown = stats_dropped_backlog = stats_not_made = 0;
         stats_cycle_ms = 0.0;
+        stats_gpu_gap_ms = 0.0;
     }
 }
 
