@@ -307,6 +307,7 @@ constexpr uint32_t SkySlot(uint32_t records) {
 constexpr uint32_t BounceFlagEmissive = 32;
 constexpr uint32_t BounceFlagPortals = 64; // rt_direct.h DirectFlagPortals
 constexpr uint32_t BounceFlagWater = 128;
+constexpr uint32_t BounceFlagWaterSheets = 256;
 constexpr size_t FlameMaxParticles = 512;
 constexpr size_t FlameMaxClusters = 32;
 constexpr uint32_t FlameBlockWords = 4 + 4 * FlameMaxClusters;
