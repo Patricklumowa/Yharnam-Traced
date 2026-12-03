@@ -7,7 +7,7 @@
 
 namespace Vulkan::Rt {
 
-constexpr uint32_t SharcSlotsLog2 = 20;
+constexpr uint32_t SharcSlotsLog2 = 19;
 constexpr uint32_t SharcSlots = 1u << SharcSlotsLog2;
 constexpr uint32_t SharcEntryWords = 8;
 constexpr uint64_t SharcBytes = uint64_t(SharcSlots) * SharcEntryWords * 4;
