@@ -1092,7 +1092,10 @@ void DlssFrameGen::EnsureSlotUi(Slot& slot, vk::Extent2D extent) {
     }
     WaitAllInputs();
     {
-        std::scoped_lock lock{Scheduler::submit_mutex};
+        std::scoped_lock lock{Scheduler::present_mutex, Scheduler::submit_mutex};
+        if (instance.HasDedicatedPresentQueue()) {
+            (void)instance.GetPresentQueue().waitIdle();
+        }
         (void)instance.GetGraphicsQueue().waitIdle();
     }
     const auto device = instance.GetDevice();
@@ -1126,7 +1129,10 @@ void DlssFrameGen::EnsureSlotLetterbox(Slot& slot, vk::Format format, vk::Extent
     }
     WaitAllInputs();
     {
-        std::scoped_lock lock{Scheduler::submit_mutex};
+        std::scoped_lock lock{Scheduler::present_mutex, Scheduler::submit_mutex};
+        if (instance.HasDedicatedPresentQueue()) {
+            (void)instance.GetPresentQueue().waitIdle();
+        }
         (void)instance.GetGraphicsQueue().waitIdle();
     }
     const auto device = instance.GetDevice();
@@ -1160,7 +1166,10 @@ void DlssFrameGen::EnsureFinalCopy(vk::Format format, vk::Extent2D extent) {
     }
     WaitAllInputs();
     {
-        std::scoped_lock lock{Scheduler::submit_mutex};
+        std::scoped_lock lock{Scheduler::present_mutex, Scheduler::submit_mutex};
+        if (instance.HasDedicatedPresentQueue()) {
+            (void)instance.GetPresentQueue().waitIdle();
+        }
         (void)instance.GetGraphicsQueue().waitIdle();
     }
     const auto device = instance.GetDevice();
@@ -1471,11 +1480,16 @@ void DlssFrameGen::SetMode(bool on) {
     options_extent = present_extent;
     options_applied_render = options_render;
     // Dynamic: the game's limit as for 2x; the driver adds frames when the game is slower.
-    BbSettings::Get().frame_gen_multiplier.store(dynamic ? 2 : frames + 1, std::memory_order_relaxed);
-    // Shown frames per game frame while it runs (not decided per present: Streamline counts
-    // since its last state query, 1 or 3 now and then, and the FPS counter and the flip limit
-    // followed that back and forth).
-    BbSettings::Get().frame_gen_active.store(on, std::memory_order_relaxed);
+    // Don't clobber FSR 3.1's active state when switching live from DLSS-G to FSR 3.1.
+    if (on || BbSettings::Get().frame_gen.load(std::memory_order_relaxed) !=
+                  BbSettings::FrameGenFsr3) {
+        BbSettings::Get().frame_gen_multiplier.store(dynamic ? 2 : frames + 1,
+                                                     std::memory_order_relaxed);
+        // Shown frames per game frame while it runs (not decided per present: Streamline counts
+        // since its last state query, 1 or 3 now and then, and the FPS counter and the flip limit
+        // followed that back and forth).
+        BbSettings::Get().frame_gen_active.store(on, std::memory_order_relaxed);
+    }
 #else
     (void)on;
 #endif
