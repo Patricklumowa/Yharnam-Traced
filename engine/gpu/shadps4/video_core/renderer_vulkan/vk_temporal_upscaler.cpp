@@ -220,10 +220,19 @@ void PrintIssues(const char* what, u64 issues) {
 void DumpFinalFrameIfDue(const Instance& instance, Scheduler& scheduler, vk::CommandBuffer cmdbuf,
                          vk::Image image, u32 width, u32 height, vk::Format format) {
     static const char* trigger = std::getenv("BB_FINAL_DUMP_TRIGGER");
+    static const int dump_count = [] {
+        const char* env = std::getenv("BB_FINAL_DUMP_COUNT");
+        return env ? std::max(1, std::atoi(env)) : 1;
+    }();
     static int index = 0;
-    if (!trigger || std::remove(trigger) != 0) {
+    static int remaining = 0;
+    if (trigger && remaining == 0 && std::remove(trigger) == 0) {
+        remaining = dump_count;
+    }
+    if (remaining == 0) {
         return;
     }
+    --remaining;
     const bool bgra = format == vk::Format::eB8G8R8A8Unorm || format == vk::Format::eB8G8R8A8Srgb;
     DumpImages(instance, scheduler, cmdbuf, index++,
                {{image, width, height, 4, "final", bgra ? "bgra" : "rgba"}});
