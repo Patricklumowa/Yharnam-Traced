@@ -92,6 +92,12 @@ namespace BloodborneLauncher.Core
             {
                 Log(code == 0 ? L.T("The game exited normally.") : L.F($"The game exited with code {code}."),
                     code == 0 ? LogLevel.Good : LogLevel.Warn);
+                if (code == unchecked((int)0xC000001D))
+                {
+                    var hint = L.T("Illegal instruction (0xC000001D): this CPU lacks required PS4 x86-64 instructions (AVX, BMI1, MOVBE, LZCNT — needs Intel Haswell / Xeon v3+ or AMD Ryzen).");
+                    Log(hint, LogLevel.Bad);
+                    _pendingOutput.Enqueue(hint);
+                }
                 _pendingOutput.Enqueue(L.F($"— the game exited (code {code}) —"));
                 FlushOutput();
                 if (_hdrBefore.Count > 0 && WindowsHdr.Restore(_hdrBefore) is > 0 and var restored)

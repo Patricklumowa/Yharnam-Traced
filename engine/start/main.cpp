@@ -13,6 +13,9 @@
 
 #include <algorithm>
 #include <chrono>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -241,7 +244,56 @@ std::optional<Size> DisplaySize() {
     return Size{w - w % 2, h - h % 2};
 }
 
+bool CheckCpu() {
+    if (Env("BB_SKIP_CPU_CHECK", "") == "1") return true;
+#if defined(__x86_64__)
+    unsigned a = 0, b = 0, c = 0, d = 0, leaf1_c = 0, leaf7_b = 0, ext1_c = 0;
+    if (__get_cpuid(1, &a, &b, &c, &d)) leaf1_c = c;
+    if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) leaf7_b = b;
+    if (__get_cpuid(0x80000001u, &a, &b, &c, &d)) ext1_c = c;
+    bool avx = (leaf1_c & bit_AVX) && (leaf1_c & bit_OSXSAVE);
+    if (avx) {
+        unsigned lo = 0, hi = 0;
+        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        avx = (lo & 6u) == 6u;
+    }
+    const struct { bool present; const char* name; } features[] = {
+        {avx, "AVX"},
+        {(leaf7_b & bit_BMI) != 0, "BMI1"},
+        {(leaf1_c & bit_MOVBE) != 0, "MOVBE"},
+        {(ext1_c & bit_LZCNT) != 0, "LZCNT"},
+        {(leaf1_c & bit_POPCNT) != 0, "POPCNT"},
+        {(leaf1_c & bit_SSE4_2) != 0, "SSE4.2"},
+    };
+    std::string missing;
+    for (const auto& f : features) {
+        if (f.present) continue;
+        if (!missing.empty()) missing += ", ";
+        missing += f.name;
+    }
+    if (missing.empty()) return true;
+    char brand[49] = {};
+    if (__get_cpuid(0x80000000u, &a, &b, &c, &d) && a >= 0x80000004u) {
+        for (unsigned leaf = 0; leaf < 3; ++leaf) {
+            unsigned r[4];
+            __get_cpuid(0x80000002u + leaf, &r[0], &r[1], &r[2], &r[3]);
+            std::memcpy(brand + leaf * 16, r, 16);
+        }
+    }
+    const char* cpu_name = brand;
+    while (*cpu_name == ' ') ++cpu_name;
+    Log("ERROR: CPU '%s' lacks required PS4 x86-64 instructions: %s.",
+        *cpu_name ? cpu_name : "unknown", missing.c_str());
+    Log("ERROR: Bloodborne's executable runs natively on the host CPU and requires Intel Haswell "
+        "(4th-gen Core / Xeon v3, 2013) or newer, or AMD Ryzen. Set BB_SKIP_CPU_CHECK=1 to bypass.");
+    return false;
+#else
+    return true;
+#endif
+}
+
 int RunProbe(const fs::path& probe, const std::vector<std::wstring>& arguments, const fs::path& cwd) {
+    if (!CheckCpu()) return 1;
     HANDLE log = static_cast<HANDLE>(LogHandle());
     STARTUPINFOW startup{sizeof startup};
     startup.dwFlags = STARTF_USESTDHANDLES;
@@ -262,6 +314,11 @@ int RunProbe(const fs::path& probe, const std::vector<std::wstring>& arguments, 
     CloseHandle(process.hProcess);
     CloseHandle(process.hThread);
     Log("bb-probe exited with code %u", unsigned(code));
+    if (code == 0xC000001Du) {
+        Log("ERROR: bb-probe crashed with STATUS_ILLEGAL_INSTRUCTION (0xC000001D): this CPU lacks "
+            "an instruction required by the binary or Bloodborne (requires Intel Haswell / Xeon v3+ "
+            "or AMD Ryzen with AVX, BMI1, MOVBE, LZCNT).");
+    }
     return int(code);
 }
 
