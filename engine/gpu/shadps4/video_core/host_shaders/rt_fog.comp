@@ -269,6 +269,7 @@ layout(binding = 0) uniform texture2D fog_depth_cur;
 layout(binding = 1) uniform texture2D fog_depth_prev;
 layout(binding = 2, rgba16f) uniform writeonly image3D froxel_out;
 layout(binding = 3) uniform sampler3D froxel_prev;
+layout(set = 1, binding = 0) uniform accelerationStructureEXT rt_tlas;
 
 struct DirectLight {
     vec4 pos_inv_r2;
@@ -313,7 +314,7 @@ float TraceOpaque(vec3 origin, vec3 dir, float far_t) {
         return 1.0;
     }
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_count_flags.xy),
+    rayQueryInitializeEXT(q, rt_tlas,
                           gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x01u,
                           TlasPoint(tlas_count_flags.xy, origin), 0.05,
                           TlasDir(tlas_count_flags.xy, dir), far_t);
@@ -327,7 +328,7 @@ float TraceOpaque(vec3 origin, vec3 dir, float far_t) {
 // Painted window portal shaft test (only invoked indoors where moon_vis == 0 and portals exist).
 float PortalVisibility(vec3 origin, vec3 dir) {
     rayQueryEXT p;
-    rayQueryInitializeEXT(p, accelerationStructureEXT(tlas_count_flags.xy), gl_RayFlagsOpaqueEXT,
+    rayQueryInitializeEXT(p, rt_tlas, gl_RayFlagsOpaqueEXT,
                           MaskPortal, TlasPoint(tlas_count_flags.xy, origin), 0.05,
                           TlasDir(tlas_count_flags.xy, dir), 1.0e4);
     while (rayQueryProceedEXT(p)) {
@@ -337,7 +338,7 @@ float PortalVisibility(vec3 origin, vec3 dir) {
     }
     const float t_pane = rayQueryGetIntersectionTEXT(p, true);
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_count_flags.xy),
+    rayQueryInitializeEXT(q, rt_tlas,
                           gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x05u,
                           TlasPoint(tlas_count_flags.xy, origin), 0.05,
                           TlasDir(tlas_count_flags.xy, dir), t_pane);
@@ -347,7 +348,7 @@ float PortalVisibility(vec3 origin, vec3 dir) {
         return 0.0;
     }
     rayQueryEXT far_q;
-    rayQueryInitializeEXT(far_q, accelerationStructureEXT(tlas_count_flags.xy),
+    rayQueryInitializeEXT(far_q, rt_tlas,
                           gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x05u,
                           TlasPoint(tlas_count_flags.xy, origin), t_pane + PortalWall,
                           TlasDir(tlas_count_flags.xy, dir), 1.0e4);

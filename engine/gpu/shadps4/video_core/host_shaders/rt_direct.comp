@@ -98,6 +98,7 @@ layout(binding = 13, std430) readonly buffer UvPool {
 
 const uint MaxSurfaceTextures = 1024u;
 layout(set = 1, binding = 0) uniform sampler2D surface_textures[MaxSurfaceTextures];
+layout(set = 2, binding = 0) uniform accelerationStructureEXT rt_tlas;
 
 const uint SurfaceAlphaTest = 1u;
 const uint SurfaceHasUv = 2u;
@@ -406,7 +407,7 @@ float SmokeOpacity(uint instance, uint primitive, vec2 barycentrics) {
 
 vec3 BlockerDebug(vec3 origin, vec3 dir, float t_max) {
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_count_flags.xy),
+    rayQueryInitializeEXT(q, rt_tlas,
                           gl_RayFlagsTerminateOnFirstHitEXT, 0x6Fu, TlasPoint(tlas_count_flags.xy, origin), TMin(), TlasDir(tlas_count_flags.xy, dir), t_max);
     vec3 c = vec3(0.0);
     bool seen = false;
@@ -451,7 +452,7 @@ const float GlassTransmit = 0.85;
 // Single SurfaceRecord SSBO fetch per candidate hit (eliminates 3x redundant loads on foliage).
 float SegmentTransmittance(vec3 origin, vec3 dir, float t_min, float t_max) {
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_count_flags.xy),
+    rayQueryInitializeEXT(q, rt_tlas,
                           gl_RayFlagsTerminateOnFirstHitEXT, 0x6Fu & ~MaskPortal, TlasPoint(tlas_count_flags.xy, origin), t_min, TlasDir(tlas_count_flags.xy, dir),
                           t_max);
     float t = 1.0;
@@ -490,7 +491,7 @@ float SegmentTransmittance(vec3 origin, vec3 dir, float t_min, float t_max) {
 bool through_portal = false;
 bool PortalAhead(vec3 origin, vec3 dir, float t_max) {
     rayQueryEXT p;
-    rayQueryInitializeEXT(p, accelerationStructureEXT(tlas_count_flags.xy),
+    rayQueryInitializeEXT(p, rt_tlas,
                           gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, MaskPortal,
                           TlasPoint(tlas_count_flags.xy, origin), TMin(), TlasDir(tlas_count_flags.xy, dir), t_max);
     while (rayQueryProceedEXT(p)) {
@@ -503,7 +504,7 @@ float Transmittance(vec3 origin, vec3 dir, float t_max) {
     float t_end = t_max;
     if ((Flags() & FlagPortals) != 0u) {
         rayQueryEXT p;
-        rayQueryInitializeEXT(p, accelerationStructureEXT(tlas_count_flags.xy), gl_RayFlagsOpaqueEXT,
+        rayQueryInitializeEXT(p, rt_tlas, gl_RayFlagsOpaqueEXT,
                               MaskPortal, TlasPoint(tlas_count_flags.xy, origin), TMin(), TlasDir(tlas_count_flags.xy, dir), t_max);
         while (rayQueryProceedEXT(p)) {
         }
@@ -529,7 +530,7 @@ float PointTransmittance(vec3 origin, vec3 dir, float t_max) {
         return t;
     }
     rayQueryEXT p;
-    rayQueryInitializeEXT(p, accelerationStructureEXT(tlas_count_flags.xy), gl_RayFlagsOpaqueEXT,
+    rayQueryInitializeEXT(p, rt_tlas, gl_RayFlagsOpaqueEXT,
                           MaskPortal, TlasPoint(tlas_count_flags.xy, origin), TMin(),
                           TlasDir(tlas_count_flags.xy, dir), t_max);
     while (rayQueryProceedEXT(p)) {
@@ -1129,7 +1130,7 @@ float ThinMoonVisibility(vec3 origin, vec3 dir, bool is_thin) {
     const uint n_surf = surfaces.length();
     {
         rayQueryEXT q;
-        rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_count_flags.xy),
+        rayQueryInitializeEXT(q, rt_tlas,
                               gl_RayFlagsTerminateOnFirstHitEXT, 0x6Fu & ~MaskPortal, o_tlas,
                               TMin(), d_tlas, t_max);
         float t = 1.0;
@@ -1195,7 +1196,7 @@ float ThinMoonVisibility(vec3 origin, vec3 dir, bool is_thin) {
     // 2) NoOpaque traversal restricted strictly to thin/double-sided/glass/blended instances.
     {
         rayQueryEXT q_thick;
-        rayQueryInitializeEXT(q_thick, accelerationStructureEXT(tlas_count_flags.xy),
+        rayQueryInitializeEXT(q_thick, rt_tlas,
                               gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
                               MaskThick, o_tlas, TMin(), d_tlas, ThinNear);
         while (rayQueryProceedEXT(q_thick)) {
@@ -1205,7 +1206,7 @@ float ThinMoonVisibility(vec3 origin, vec3 dir, bool is_thin) {
         }
     }
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_count_flags.xy), gl_RayFlagsNoOpaqueEXT,
+    rayQueryInitializeEXT(q, rt_tlas, gl_RayFlagsNoOpaqueEXT,
                           MaskThin | 0x02u, o_tlas, TMin(), d_tlas, ThinNear);
     float t = 1.0;
     const float thin_t = ThinTransmit();
@@ -1285,7 +1286,7 @@ bool ThinCard(Surface s) {
     // in fixed-function BVH traversal without invoking software alpha tests or SurfaceAlphaCoarse.
     {
         rayQueryEXT tq;
-        rayQueryInitializeEXT(tq, accelerationStructureEXT(tlas_count_flags.xy),
+        rayQueryInitializeEXT(tq, rt_tlas,
                               gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
                               MaskThin, o_cam, t0, d_cam, t1);
         while (rayQueryProceedEXT(tq)) {
@@ -1297,7 +1298,7 @@ bool ThinCard(Surface s) {
     }
     const uint n_surf = surfaces.length();
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_count_flags.xy), gl_RayFlagsNoneEXT,
+    rayQueryInitializeEXT(q, rt_tlas, gl_RayFlagsNoneEXT,
                           ThinMaskSolid, o_cam, t0, d_cam, t1);
     while (rayQueryProceedEXT(q)) {
         if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionTriangleEXT) {
@@ -1895,7 +1896,7 @@ void PickRay(uint base, uint light, float w, Surface s) {
     pick[base + 2u] = floatBitsToUint(LightVisibility(light, s));
     const float t_max = max(ray_len - gap, TMin());
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_count_flags.xy), gl_RayFlagsNoneEXT, 0x6Fu,
+    rayQueryInitializeEXT(q, rt_tlas, gl_RayFlagsNoneEXT, 0x6Fu,
                           TlasPoint(tlas_count_flags.xy, s.origin), TMin(), TlasDir(tlas_count_flags.xy, dir), t_max);
     uint rejected = 0u;
     uint first = 0xFFFFFFFFu;
@@ -1971,7 +1972,7 @@ void PickCamera(vec3 p) {
     uint hits = 0u;
     for (uint k = 0u; k < PickCamHits; ++k) {
         rayQueryEXT q;
-        rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_count_flags.xy), gl_RayFlagsNoneEXT,
+        rayQueryInitializeEXT(q, rt_tlas, gl_RayFlagsNoneEXT,
                               0x7Fu, TlasPoint(tlas_count_flags.xy, vec3(0.0)), t_min, TlasDir(tlas_count_flags.xy, dir), 1e6);
         while (rayQueryProceedEXT(q)) {
             if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
@@ -1998,7 +1999,7 @@ void PickCamera(vec3 p) {
     }
     const float window = PickGlassWindow * dist + PickGlassSlack;
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_count_flags.xy), gl_RayFlagsNoneEXT,
+    rayQueryInitializeEXT(q, rt_tlas, gl_RayFlagsNoneEXT,
                           PickMaskSolid, TlasPoint(tlas_count_flags.xy, vec3(0.0)), max(dist - window, 0.0), TlasDir(tlas_count_flags.xy, dir), dist + window);
     while (rayQueryProceedEXT(q)) {
         if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
@@ -2060,7 +2061,7 @@ void PickWrite(ivec2 pixel, Surface s, uint tile_lights, float depth) {
             // What the moon's centre ray meets (solid or alpha-passing), for the log.
             if (dot(s.n, mL) > 0.0) {
                 rayQueryEXT q;
-                rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_count_flags.xy), gl_RayFlagsNoneEXT,
+                rayQueryInitializeEXT(q, rt_tlas, gl_RayFlagsNoneEXT,
                                       0x6Fu & ~MaskPortal, TlasPoint(tlas_count_flags.xy, s.origin), TMin(),
                                       TlasDir(tlas_count_flags.xy, mL), 1.0e4);
                 while (rayQueryProceedEXT(q)) {
@@ -2148,7 +2149,7 @@ void KeptProbe(vec3 p) {
     }
     const vec3 dir = p / dist;
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_count_flags.xy), gl_RayFlagsNoneEXT,
+    rayQueryInitializeEXT(q, rt_tlas, gl_RayFlagsNoneEXT,
                           PickMaskSolid, TlasPoint(tlas_count_flags.xy, vec3(0.0)), t_min,
                           TlasDir(tlas_count_flags.xy, dir), t_max);
     while (rayQueryProceedEXT(q)) {

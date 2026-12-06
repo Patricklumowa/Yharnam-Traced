@@ -799,6 +799,9 @@ private:
     std::vector<u32> material_resets;
     bool material_cleared = false;
     vk::UniqueAccelerationStructureKHR tlas;
+    vk::UniqueDescriptorSetLayout tlas_layout;
+    vk::UniqueDescriptorPool tlas_descriptor_pool;
+    vk::DescriptorSet tlas_set;
     u64 tlas_address = 0;
     u64 tlas_frame = 0;
     u64 tlas_tick = 0;

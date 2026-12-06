@@ -31,6 +31,7 @@
 #include <vk_mem_alloc.h>
 #include <xxhash.h>
 #include <fstream>
+#include <functional>
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/host_shaders/rt_debug_comp.h"
 #include "video_core/host_shaders/rt_gather_comp.h"
@@ -702,8 +703,14 @@ RayTracing::RayTracing(const Instance& instance_, Scheduler& scheduler_, Runtime
     if (!Wanted()) {
         return;
     }
+    const auto set_fail_reason = [](const char* reason) {
+        auto& s = BbSettings::Get();
+        std::snprintf(s.pt_fail_reason, sizeof(s.pt_fail_reason), "%s", reason);
+        s.pt_fail_reason_ready.store(true, std::memory_order_release);
+    };
     if (!instance.IsRayQuerySupported()) {
         Log("Ray tracing: off (device extensions unavailable)\n");
+        set_fail_reason("GPU or driver does not expose Vulkan ray query / acceleration structure extensions.");
         return;
     }
     Rt::LiveKnobs().Open(std::getenv("BB_RT_CFG"));
@@ -728,6 +735,7 @@ RayTracing::RayTracing(const Instance& instance_, Scheduler& scheduler_, Runtime
     if (!positions_address) {
         Log("Ray tracing: off (object motion capture is off: enable Object motion vectors "
             "and an upscaler, or BB_OBJECT_MOTION=1)\n");
+        set_fail_reason("Object motion vectors capture failed or was disabled.");
         return;
     }
     range = EnvFloat("BB_RT_RANGE", 50.0f, 0.01f, 1e6f);
@@ -844,7 +852,7 @@ RayTracing::RayTracing(const Instance& instance_, Scheduler& scheduler_, Runtime
                     .restir_di = true,
                     .gi_pipeline = surface_ok && instance.IsRayTracingPipelineSupported(),
                     .gi_ser = surface_ok && instance.IsRayTracingReorderSupported(),
-                    .ptlas = instance.IsPartitionedAccelerationStructureSupported(),
+                    .ptlas = false,
                     .rr = true};
     if (!surface_ok) {
         Log("Ray tracing: hit surfaces off (%s), GI, reflections and ReSTIR GI unavailable\n",
@@ -898,10 +906,16 @@ RayTracing::RayTracing(const Instance& instance_, Scheduler& scheduler_, Runtime
     }
     direct_lights_wanted = direct_enabled || reflect_enabled || (gi_enabled && gi_bounces > 0);
     made = Rt::MergeFeatures(Rt::NoFeatures(), Rt::BuildSet(toggles));
-    if (!CreateResources() ||
-        (Rt::NeedsSurfaces(made) && !(surface_made = CreateSurfaceResources())) ||
-        !CreatePipelines(made)) {
-        Log("Ray tracing: off (resource creation failed)\n");
+    const bool resources_ok = CreateResources();
+    const bool surfaces_ok = !resources_ok || !Rt::NeedsSurfaces(made) ||
+                             (surface_made = CreateSurfaceResources());
+    const bool pipelines_ok = resources_ok && surfaces_ok && CreatePipelines(made);
+    if (!resources_ok || !surfaces_ok || !pipelines_ok) {
+        const char* stage = !resources_ok  ? "RT acceleration structure / buffer allocation failed"
+                            : !surfaces_ok ? "RT surface descriptor resources failed"
+                                           : "RT shader pipeline creation failed (see console log)";
+        Log("Ray tracing: off (resource creation failed: %s)\n", stage);
+        set_fail_reason(stage);
         DestroyResources();
         return;
     }
@@ -1564,10 +1578,70 @@ bool RayTracing::CreateResources() {
     tlas = std::move(tlas_result.value);
     tlas_address = device.getAccelerationStructureAddressKHR({.accelerationStructure = *tlas});
     khr_tlas_address = tlas_address;
+    if (!tlas_address) {
+        return false;
+    }
+    const vk::DescriptorSetLayoutBinding tlas_binding{
+        .binding = 0,
+        .descriptorType = vk::DescriptorType::eAccelerationStructureKHR,
+        .descriptorCount = 1,
+        .stageFlags = toggle_avail.gi_pipeline
+                          ? vk::ShaderStageFlagBits::eCompute | GiRtStages
+                          : vk::ShaderStageFlags{vk::ShaderStageFlagBits::eCompute},
+    };
+    auto tlas_layout_res = device.createDescriptorSetLayoutUnique({
+        .bindingCount = 1,
+        .pBindings = &tlas_binding,
+    });
+    if (tlas_layout_res.result != vk::Result::eSuccess) {
+        Log("Ray tracing: TLAS descriptor layout failed (%s)\n",
+            vk::to_string(tlas_layout_res.result).c_str());
+        return false;
+    }
+    tlas_layout = std::move(tlas_layout_res.value);
+    const vk::DescriptorPoolSize tlas_pool_size{
+        .type = vk::DescriptorType::eAccelerationStructureKHR,
+        .descriptorCount = 1,
+    };
+    auto tlas_pool_res = device.createDescriptorPoolUnique({
+        .maxSets = 1,
+        .poolSizeCount = 1,
+        .pPoolSizes = &tlas_pool_size,
+    });
+    if (tlas_pool_res.result != vk::Result::eSuccess) {
+        Log("Ray tracing: TLAS descriptor pool failed (%s)\n",
+            vk::to_string(tlas_pool_res.result).c_str());
+        return false;
+    }
+    tlas_descriptor_pool = std::move(tlas_pool_res.value);
+    const vk::DescriptorSetLayout tlas_layout_h = *tlas_layout;
+    auto tlas_sets = device.allocateDescriptorSets({
+        .descriptorPool = *tlas_descriptor_pool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &tlas_layout_h,
+    });
+    if (tlas_sets.result != vk::Result::eSuccess || tlas_sets.value.empty()) {
+        Log("Ray tracing: TLAS descriptor set allocation failed (%s)\n",
+            vk::to_string(tlas_sets.result).c_str());
+        return false;
+    }
+    tlas_set = tlas_sets.value[0];
+    const vk::AccelerationStructureKHR tlas_h = *tlas;
+    const vk::WriteDescriptorSetAccelerationStructureKHR tlas_as_write{
+        .accelerationStructureCount = 1,
+        .pAccelerationStructures = &tlas_h,
+    };
+    const vk::WriteDescriptorSet tlas_write{
+        .pNext = &tlas_as_write,
+        .dstSet = tlas_set,
+        .dstBinding = 0,
+        .descriptorCount = 1,
+        .descriptorType = vk::DescriptorType::eAccelerationStructureKHR,
+    };
+    device.updateDescriptorSets(tlas_write, {});
     if (!toggle_avail.ptlas) {
-        Log("Ray tracing: partitioned TLAS off (%s; the live switch needs it at launch), KHR TLAS "
-            "rebuilt every frame\n",
-            instance.PartitionedAccelerationStructureProblem().c_str());
+        Log("Ray tracing: partitioned TLAS off (descriptor-bound KHR TLAS active), KHR TLAS "
+            "rebuilt every frame\n");
     } else if (!toggles.ptlas) {
         Log("Ray tracing: partitioned TLAS off (BB_RT_PTLAS=1 or the live switch turns it on), "
             "KHR TLAS rebuilt every frame\n");
@@ -1578,7 +1652,7 @@ bool RayTracing::CreateResources() {
     } else {
         toggles.ptlas = ptlas_pending = false;
     }
-    return tlas_address != 0;
+    return true;
 }
 
 bool RayTracing::CreateFeatureRings(const Rt::LiveToggles& f) {
@@ -1686,6 +1760,9 @@ void RayTracing::DestroyResources() {
             buffer->address = 0;
         }
     }
+    tlas_set = vk::DescriptorSet{};
+    tlas_descriptor_pool.reset();
+    tlas_layout.reset();
     tlas.reset();
     ptlas.Destroy(instance);
     ptlas_on = ptlas_made = ptlas_pending = false;
@@ -2593,20 +2670,45 @@ bool RayTracing::RebuildHotShader(HotShader& hs, std::span<const u32> code) {
 
 bool RayTracing::CreatePipelines(const Rt::LiveToggles& f) {
     const auto device = instance.GetDevice();
-    const auto make = [&](std::span<const vk::DescriptorSetLayoutBinding> bindings,
-                          u32 push_bytes, std::span<const u32> code,
-                          vk::UniqueDescriptorSetLayout& layout,
-                          vk::UniquePipelineLayout& pipeline_layout,
-                          vk::UniquePipeline& pipeline, vk::DescriptorSetLayout extra = {}) {
+    struct PendingCompute {
+        const char* hot_name{};
+        const char* label{};
+        std::span<const u32> code{};
+        std::vector<u32> file_code{};
+        Rt::FileStamp stamp{};
+        vk::UniquePipelineLayout* pipeline_layout{};
+        vk::UniquePipeline* pipeline{};
+        vk::UniquePipeline built{};
+        vk::Result result{vk::Result::eSuccess};
+        bool file_fallback{false};
+        bool required{true};
+        std::function<void()> on_fail{};
+    };
+    std::vector<PendingCompute> pending_compute;
+    const auto enqueue = [&](std::span<const vk::DescriptorSetLayoutBinding> bindings,
+                             u32 push_bytes, std::span<const u32> code,
+                             vk::UniqueDescriptorSetLayout& layout,
+                             vk::UniquePipelineLayout& pipeline_layout,
+                             vk::UniquePipeline& pipeline, vk::DescriptorSetLayout extra1 = {},
+                             vk::DescriptorSetLayout extra2 = {}, bool required = true,
+                             std::function<void()> on_fail = {}) {
         if (pipeline) {
             return true;
         }
+        const char* hot_name = HotShaderName(code.data());
+        const char* label = hot_name ? hot_name : "rt_shader";
         auto layout_result = device.createDescriptorSetLayoutUnique({
             .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
             .bindingCount = static_cast<u32>(bindings.size()),
             .pBindings = bindings.data(),
         });
         if (layout_result.result != vk::Result::eSuccess) {
+            Log("Ray tracing: %s descriptor layout failed (%s)\n", label,
+                vk::to_string(layout_result.result).c_str());
+            if (!required && on_fail) {
+                on_fail();
+                return true;
+            }
             return false;
         }
         layout = std::move(layout_result.value);
@@ -2615,18 +2717,24 @@ bool RayTracing::CreatePipelines(const Rt::LiveToggles& f) {
             .offset = 0,
             .size = push_bytes,
         };
-        const std::array<vk::DescriptorSetLayout, 2> set_layouts{*layout, extra};
+        const std::array<vk::DescriptorSetLayout, 3> set_layouts{*layout, extra1, extra2};
+        const u32 set_count = extra2 ? 3u : (extra1 ? 2u : 1u);
         auto pipeline_layout_result = device.createPipelineLayoutUnique({
-            .setLayoutCount = extra ? 2u : 1u,
+            .setLayoutCount = set_count,
             .pSetLayouts = set_layouts.data(),
             .pushConstantRangeCount = 1,
             .pPushConstantRanges = &range,
         });
         if (pipeline_layout_result.result != vk::Result::eSuccess) {
+            Log("Ray tracing: %s pipeline layout failed (%s)\n", label,
+                vk::to_string(pipeline_layout_result.result).c_str());
+            if (!required && on_fail) {
+                on_fail();
+                return true;
+            }
             return false;
         }
         pipeline_layout = std::move(pipeline_layout_result.value);
-        const char* hot_name = HotShaderName(code.data());
         std::vector<u32> file_code;
         Rt::FileStamp stamp{};
         if (hot_name && !shader_dir.empty()) {
@@ -2637,33 +2745,107 @@ bool RayTracing::CreatePipelines(const Rt::LiveToggles& f) {
                     file_code.empty() ? "ignored (not SPIR-V):" : "loaded from", path.c_str());
             }
         }
-        const auto build = [&](std::span<const u32> spv) {
-            const auto module = CompileSPV(spv, device);
-            auto result = device.createComputePipelineUnique(
-                {}, vk::ComputePipelineCreateInfo{
-                        .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
-                                  .module = module,
-                                  .pName = "main"},
-                        .layout = *pipeline_layout,
-                    });
-            device.destroyShaderModule(module);
-            return result;
-        };
-        auto pipeline_result = build(file_code.empty() ? code : std::span<const u32>(file_code));
-        if (pipeline_result.result != vk::Result::eSuccess && !file_code.empty()) {
-            Log("Ray tracing: shader %s from %s failed to build, using the embedded code\n",
-                hot_name, shader_dir.c_str());
-            stamp = {};
-            pipeline_result = build(code);
-        }
-        if (pipeline_result.result != vk::Result::eSuccess) {
-            return false;
-        }
-        pipeline = std::move(pipeline_result.value);
-        if (hot_name) {
-            hot_shaders.push_back({hot_name, &pipeline_layout, &pipeline, stamp});
-        }
+        pending_compute.push_back(PendingCompute{
+            .hot_name = hot_name,
+            .label = label,
+            .code = code,
+            .file_code = std::move(file_code),
+            .stamp = stamp,
+            .pipeline_layout = &pipeline_layout,
+            .pipeline = &pipeline,
+            .required = required,
+            .on_fail = std::move(on_fail),
+        });
         return true;
+    };
+    const auto make = [&](std::span<const vk::DescriptorSetLayoutBinding> bindings,
+                          u32 push_bytes, std::span<const u32> code,
+                          vk::UniqueDescriptorSetLayout& layout,
+                          vk::UniquePipelineLayout& pipeline_layout,
+                          vk::UniquePipeline& pipeline, vk::DescriptorSetLayout extra1 = {},
+                          vk::DescriptorSetLayout extra2 = {}) {
+        return enqueue(bindings, push_bytes, code, layout, pipeline_layout, pipeline, extra1,
+                       extra2, true, {});
+    };
+    const auto flush_compute = [&]() -> bool {
+        if (pending_compute.empty()) {
+            return true;
+        }
+        const auto compile_one = [&](PendingCompute& job) {
+            const auto build = [&](std::span<const u32> spv) {
+                const auto module = CompileSPV(spv, device);
+                auto result = device.createComputePipelineUnique(
+                    {}, vk::ComputePipelineCreateInfo{
+                            .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
+                                      .module = module,
+                                      .pName = "main"},
+                            .layout = **job.pipeline_layout,
+                        });
+                device.destroyShaderModule(module);
+                return result;
+            };
+            auto res = build(job.file_code.empty() ? job.code
+                                                   : std::span<const u32>(job.file_code));
+            if (res.result != vk::Result::eSuccess && !job.file_code.empty()) {
+                job.file_fallback = true;
+                job.stamp = {};
+                res = build(job.code);
+            }
+            job.result = res.result;
+            if (res.result == vk::Result::eSuccess) {
+                job.built = std::move(res.value);
+            }
+        };
+        const size_t total = pending_compute.size();
+        const size_t threads =
+            std::min(total, std::max<size_t>(1, std::min<size_t>(8, std::thread::hardware_concurrency())));
+        if (threads <= 1) {
+            for (auto& job : pending_compute) {
+                compile_one(job);
+            }
+        } else {
+            std::atomic<size_t> next{0};
+            std::vector<std::thread> workers;
+            workers.reserve(threads);
+            for (size_t i = 0; i < threads; ++i) {
+                workers.emplace_back([&] {
+                    for (;;) {
+                        const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= total) {
+                            break;
+                        }
+                        compile_one(pending_compute[idx]);
+                    }
+                });
+            }
+            for (auto& w : workers) {
+                w.join();
+            }
+        }
+        bool ok = true;
+        for (auto& job : pending_compute) {
+            if (job.file_fallback) {
+                Log("Ray tracing: shader %s from %s failed to build, using the embedded code\n",
+                    job.hot_name, shader_dir.c_str());
+            }
+            if (job.result != vk::Result::eSuccess) {
+                Log("Ray tracing: %s compute pipeline failed (%s)\n", job.label,
+                    vk::to_string(job.result).c_str());
+                if (job.on_fail) {
+                    job.on_fail();
+                }
+                if (job.required) {
+                    ok = false;
+                }
+                continue;
+            }
+            *job.pipeline = std::move(job.built);
+            if (job.hot_name) {
+                hot_shaders.push_back({job.hot_name, job.pipeline_layout, job.pipeline, job.stamp});
+            }
+        }
+        pending_compute.clear();
+        return ok;
     };
     const auto binding = [](u32 index, vk::DescriptorType type) {
         return vk::DescriptorSetLayoutBinding{.binding = index,
@@ -2682,10 +2864,13 @@ bool RayTracing::CreatePipelines(const Rt::LiveToggles& f) {
         binding(0, Type::eStorageBuffer),
         binding(1, Type::eStorageBuffer),
     }};
-    if (omm_enabled && !make(omm_bindings, sizeof(OmmConstants), RT_OMM_BAKE_COMP, omm_layout,
-                             omm_pipeline_layout, omm_pipeline, *surface_layout)) {
-        Log("Ray tracing: opacity micromaps off (bake pipeline failed)\n");
-        omm_enabled = false;
+    if (omm_enabled) {
+        enqueue(omm_bindings, sizeof(OmmConstants), RT_OMM_BAKE_COMP, omm_layout,
+                omm_pipeline_layout, omm_pipeline, *surface_layout, {}, false, [&] {
+                    Log("Ray tracing: opacity micromaps off (bake pipeline failed)\n");
+                    omm_enabled = false;
+                });
+        flush_compute();
     }
     const std::array<vk::DescriptorSetLayoutBinding, 4> probe_bindings = {{
         binding(0, Type::eStorageBuffer),
@@ -2745,7 +2930,7 @@ bool RayTracing::CreatePipelines(const Rt::LiveToggles& f) {
         binding(5, Type::eSampledImage),
     }};
     if (shadows_enabled && !make(shadow_bindings, 4, RT_SHADOW_COMP, shadow_layout,
-                                 shadow_pipeline_layout, shadow_pipeline)) {
+                                 shadow_pipeline_layout, shadow_pipeline, *tlas_layout)) {
         return false;
     }
     const std::array<vk::DescriptorSetLayoutBinding, 3> fog_depth_bindings = {{
@@ -2783,7 +2968,7 @@ bool RayTracing::CreatePipelines(const Rt::LiveToggles& f) {
         (!make(fog_depth_bindings, 4, RT_FOG_DEPTH_COMP, fog_depth_layout,
                fog_depth_pipeline_layout, fog_depth_pipeline) ||
          !make(fog_inject_bindings, 4, RT_FOG_COMP, fog_layout, fog_pipeline_layout,
-               fog_pipeline) ||
+               fog_pipeline, *tlas_layout) ||
          !make(fog_integrate_bindings, 4, RT_FOG_INTEGRATE_COMP, fog_integrate_layout,
                fog_integrate_pipeline_layout, fog_integrate_pipeline) ||
          !make(fog_apply_bindings, 4, RT_FOG_APPLY_COMP, fog_apply_layout,
@@ -2806,34 +2991,37 @@ bool RayTracing::CreatePipelines(const Rt::LiveToggles& f) {
         binding(2, Type::eStorageBuffer),
         binding(3, Type::eStorageBuffer),
     }};
-    if ((f.gi || f.reflect || f.fog) && !world_set_pipeline &&
-        !make(world_set_bindings, sizeof(WorldSetPush), RT_WORLD_SET_COMP, world_set_layout,
-              world_set_pipeline_layout, world_set_pipeline)) {
-        Log("Ray tracing: world set vote unavailable (pipeline failed): GI/reflection hits use "
-            "each pixel's own directional set\n");
-        world_set_pipeline.reset();
+    if ((f.gi || f.reflect || f.fog) && !world_set_pipeline) {
+        enqueue(world_set_bindings, sizeof(WorldSetPush), RT_WORLD_SET_COMP, world_set_layout,
+                world_set_pipeline_layout, world_set_pipeline, {}, {}, false, [&] {
+                    Log("Ray tracing: world set vote unavailable (pipeline failed): GI/reflection "
+                        "hits use each pixel's own directional set\n");
+                    world_set_pipeline.reset();
+                });
     }
     const std::array<vk::DescriptorSetLayoutBinding, 2> moon_dir_bindings = {{
         binding(0, Type::eStorageBuffer),
         binding(1, Type::eStorageBuffer),
     }};
-    if (sky_enabled && !moon_dir_pipeline &&
-        !make(moon_dir_bindings, sizeof(MoonDirPush), RT_MOON_DIR_COMP, moon_dir_layout,
-              moon_dir_pipeline_layout, moon_dir_pipeline)) {
-        Log("Ray tracing: moon direction from the sky unavailable (pipeline failed): light 1 "
-            "keeps the game's direction\n");
-        moon_dir_pipeline.reset();
+    if (sky_enabled && !moon_dir_pipeline) {
+        enqueue(moon_dir_bindings, sizeof(MoonDirPush), RT_MOON_DIR_COMP, moon_dir_layout,
+                moon_dir_pipeline_layout, moon_dir_pipeline, {}, {}, false, [&] {
+                    Log("Ray tracing: moon direction from the sky unavailable (pipeline failed): "
+                        "light 1 keeps the game's direction\n");
+                    moon_dir_pipeline.reset();
+                });
     }
     const std::array<vk::DescriptorSetLayoutBinding, 3> exposure_bindings = {{
         binding(0, Type::eSampledImage),
         binding(1, Type::eStorageImage),
         binding(2, Type::eStorageBuffer),
     }};
-    if (f.gi && !exposure_pipeline &&
-        !make(exposure_bindings, sizeof(ExposurePush), RT_EXPOSURE_COMP, exposure_layout,
-              exposure_pipeline_layout, exposure_pipeline)) {
-        Log("Ray tracing: eye adaptation unavailable (pipeline failed)\n");
-        exposure_pipeline.reset();
+    if (f.gi && !exposure_pipeline) {
+        enqueue(exposure_bindings, sizeof(ExposurePush), RT_EXPOSURE_COMP, exposure_layout,
+                exposure_pipeline_layout, exposure_pipeline, {}, {}, false, [&] {
+                    Log("Ray tracing: eye adaptation unavailable (pipeline failed)\n");
+                    exposure_pipeline.reset();
+                });
     }
     const std::array<vk::DescriptorSetLayoutBinding, 17> direct_bindings = {{
         binding(0, Type::eSampledImage),
@@ -2855,7 +3043,8 @@ bool RayTracing::CreatePipelines(const Rt::LiveToggles& f) {
         binding(19, Type::eSampledImage),
     }};
     if (f.direct && !make(direct_bindings, 4, RT_DIRECT_COMP, direct_layout,
-                                direct_pipeline_layout, direct_pipeline, *surface_layout)) {
+                                direct_pipeline_layout, direct_pipeline, *surface_layout,
+                                *tlas_layout)) {
         return false;
     }
     const std::array<vk::DescriptorSetLayoutBinding, 9> ao_bindings = {{
@@ -2869,10 +3058,12 @@ bool RayTracing::CreatePipelines(const Rt::LiveToggles& f) {
         binding(12, Type::eStorageBuffer),
         binding(13, Type::eStorageBuffer),
     }};
-    if (f.ao && !make(ao_bindings, 4, RT_AO_COMP, ao_layout, ao_pipeline_layout,
-                                 ao_pipeline, *surface_layout)) {
-        Log("Ray tracing: ambient occlusion unavailable (pipeline failed)\n");
-        toggle_avail.ao = toggles.ao = ao_enabled = false;
+    if (f.ao) {
+        enqueue(ao_bindings, 4, RT_AO_COMP, ao_layout, ao_pipeline_layout, ao_pipeline,
+                *surface_layout, *tlas_layout, false, [&] {
+                    Log("Ray tracing: ambient occlusion unavailable (pipeline failed)\n");
+                    toggle_avail.ao = toggles.ao = ao_enabled = false;
+                });
     }
     std::array<vk::DescriptorSetLayoutBinding, 16> restir_bindings{};
     for (u32 i = 0; i < 9; ++i) {
@@ -2887,9 +3078,11 @@ bool RayTracing::CreatePipelines(const Rt::LiveToggles& f) {
     restir_bindings[11] = binding(11, Type::eStorageBuffer);
     if (f.restir_di &&
         (!make(restir_bindings, 4, RT_RESTIR_TEMPORAL_COMP, restir_temporal_layout,
-               restir_temporal_pipeline_layout, restir_temporal_pipeline, *surface_layout) ||
+               restir_temporal_pipeline_layout, restir_temporal_pipeline, *surface_layout,
+               *tlas_layout) ||
          !make(restir_bindings, 4, RT_RESTIR_SPATIAL_COMP, restir_spatial_layout,
-               restir_spatial_pipeline_layout, restir_spatial_pipeline, *surface_layout))) {
+               restir_spatial_pipeline_layout, restir_spatial_pipeline, *surface_layout,
+               *tlas_layout))) {
         return false;
     }
     std::array<vk::DescriptorSetLayoutBinding, 32> reflect_bindings{};
@@ -2935,13 +3128,17 @@ bool RayTracing::CreatePipelines(const Rt::LiveToggles& f) {
     restir_pass_bindings[16] = binding(16, Type::eStorageBuffer);
     if (f.restir_gi &&
         !(make(restir_init_bindings, 4, RT_RESTIR_GI_INIT_COMP, restir_gi_init_layout,
-               restir_gi_init_pipeline_layout, restir_gi_init_pipeline, *surface_layout) &&
+               restir_gi_init_pipeline_layout, restir_gi_init_pipeline, *surface_layout,
+               *tlas_layout) &&
           make(restir_resolve_bindings, 4, RT_RESTIR_GI_RESOLVE_COMP, restir_gi_resolve_layout,
-               restir_gi_resolve_pipeline_layout, restir_gi_resolve_pipeline, *surface_layout) &&
+               restir_gi_resolve_pipeline_layout, restir_gi_resolve_pipeline, *surface_layout,
+               *tlas_layout) &&
           make(restir_pass_bindings, 4, RT_RESTIR_GI_TEMPORAL_COMP, restir_gi_temporal_layout,
-               restir_gi_temporal_pipeline_layout, restir_gi_temporal_pipeline, *surface_layout) &&
+               restir_gi_temporal_pipeline_layout, restir_gi_temporal_pipeline, *surface_layout,
+               *tlas_layout) &&
           make(restir_pass_bindings, 4, RT_RESTIR_GI_SPATIAL_COMP, restir_gi_spatial_layout,
-               restir_gi_spatial_pipeline_layout, restir_gi_spatial_pipeline, *surface_layout))) {
+               restir_gi_spatial_pipeline_layout, restir_gi_spatial_pipeline, *surface_layout,
+               *tlas_layout))) {
         return false;
     }
     const bool rt_plain_new = f.gi_pipeline && !restir_gi_rt_pipelines[0];
@@ -2986,13 +3183,13 @@ bool RayTracing::CreatePipelines(const Rt::LiveToggles& f) {
           make(probe_bindings, sizeof(ProbeConstants), RT_PROBE_COMP, probe_layout,
                probe_pipeline_layout, probe_pipeline) &&
           make(debug_bindings, sizeof(DebugConstants), RT_DEBUG_COMP, debug_layout,
-               debug_pipeline_layout, debug_pipeline) &&
+               debug_pipeline_layout, debug_pipeline, *tlas_layout) &&
           (!f.reflect ||
            make(reflect_bindings, sizeof(GlassPush), RT_REFLECT_COMP, reflect_layout,
-                reflect_pipeline_layout, reflect_pipeline, *surface_layout)) &&
+                reflect_pipeline_layout, reflect_pipeline, *surface_layout, *tlas_layout)) &&
           (!f.gi ||
            (make(gi_bindings, 4, RT_GI_COMP, gi_layout, gi_pipeline_layout, gi_pipeline,
-                 *surface_layout) &&
+                 *surface_layout, *tlas_layout) &&
             make(apply_bindings, sizeof(ApplyConstants), RT_GI_APPLY_COMP, apply_layout,
                  apply_pipeline_layout, apply_pipeline))))) {
         return false;
@@ -3002,25 +3199,27 @@ bool RayTracing::CreatePipelines(const Rt::LiveToggles& f) {
         std::array<vk::DescriptorSetLayoutBinding, 24> vis_bindings{};
         std::copy(gi_bindings.begin(), gi_bindings.end(), vis_bindings.begin());
         vis_bindings[23] = binding(28, Type::eStorageBuffer);
-        if (!make(vis_bindings, sizeof(FillVisPush), RT_LIGHT_VIS_COMP, fill_vis_layout,
-                  fill_vis_pipeline_layout, fill_vis_pipeline, *surface_layout)) {
-            Log("Ray tracing: fill-light visibility off (pipeline failed)\n");
-            fill_vis_pipeline.reset();
-        }
+        enqueue(vis_bindings, sizeof(FillVisPush), RT_LIGHT_VIS_COMP, fill_vis_layout,
+                fill_vis_pipeline_layout, fill_vis_pipeline, *surface_layout, *tlas_layout, false,
+                [&] {
+                    Log("Ray tracing: fill-light visibility off (pipeline failed)\n");
+                    fill_vis_pipeline.reset();
+                });
         // The moon and cloud layer grid: the GI layout as is, its own push constants.
-        if (!make(gi_bindings, sizeof(SkyLayerPush), RT_SKY_LAYER_COMP, sky_layer_layout,
-                  sky_layer_pipeline_layout, sky_layer_pipeline, *surface_layout)) {
-            Log("Ray tracing: sky layer off (pipeline failed): light 1 keeps the game's "
-                "direction\n");
-            sky_layer_pipeline.reset();
-        }
-        if (!make(std::span<const vk::DescriptorSetLayoutBinding>{}, sizeof(SharcPush), RT_SHARC_COMP,
-                  sharc_layout, sharc_pipeline_layout, sharc_pipeline)) {
-            Log("Ray tracing: radiance cache off (BB_RT_SHARC: pipeline failed)\n");
-            sharc_pipeline.reset();
-        }
+        enqueue(gi_bindings, sizeof(SkyLayerPush), RT_SKY_LAYER_COMP, sky_layer_layout,
+                sky_layer_pipeline_layout, sky_layer_pipeline, *surface_layout, *tlas_layout, false,
+                [&] {
+                    Log("Ray tracing: sky layer off (pipeline failed): light 1 keeps the game's "
+                        "direction\n");
+                    sky_layer_pipeline.reset();
+                });
+        enqueue(std::span<const vk::DescriptorSetLayoutBinding>{}, sizeof(SharcPush), RT_SHARC_COMP,
+                sharc_layout, sharc_pipeline_layout, sharc_pipeline, {}, {}, false, [&] {
+                    Log("Ray tracing: radiance cache off (BB_RT_SHARC: pipeline failed)\n");
+                    sharc_pipeline.reset();
+                });
     }
-    return true;
+    return flush_compute();
 }
 
 bool RayTracing::CreateGiRtPipeline(
@@ -3045,10 +3244,10 @@ bool RayTracing::CreateGiRtPipeline(
         }
         restir_gi_rt_layout = std::move(layout_result.value);
         const vk::PushConstantRange range{.stageFlags = GiRtStages, .offset = 0, .size = 4};
-        const std::array<vk::DescriptorSetLayout, 2> set_layouts{*restir_gi_rt_layout,
-                                                                 *surface_layout};
+        const std::array<vk::DescriptorSetLayout, 3> set_layouts{*restir_gi_rt_layout,
+                                                                 *surface_layout, *tlas_layout};
         auto pipeline_layout_result = device.createPipelineLayoutUnique({
-            .setLayoutCount = 2,
+            .setLayoutCount = 3,
             .pSetLayouts = set_layouts.data(),
             .pushConstantRangeCount = 1,
             .pPushConstantRanges = &range,
@@ -7780,11 +7979,13 @@ void RayTracing::RecordSkyLayer(const GiDescs& gi_descs, vk::DescriptorSet surfa
     const vk::PipelineLayout sl_layout = *sky_layer_pipeline_layout;
     const vk::Buffer mat_buf = material.buffer;
     const vk::Buffer moon_buf = moon_ring.buffer;
-    scheduler.Record([gi_descs, surface_set, push, copy_moon, moon_dst, moon_stats_src, sl_pipe,
-                      sl_layout, mat_buf, moon_buf](vk::CommandBuffer cmdbuf) mutable {
+    const vk::DescriptorSet tlas_desc = tlas_set;
+    scheduler.Record([gi_descs, surface_set, tlas_desc, push, copy_moon, moon_dst, moon_stats_src,
+                      sl_pipe, sl_layout, mat_buf, moon_buf](vk::CommandBuffer cmdbuf) mutable {
         const auto gi_writes = gi_descs.BuildWrites();
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, sl_pipe);
-        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, sl_layout, 1, surface_set, {});
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, sl_layout, 1,
+                                  std::array{surface_set, tlas_desc}, {});
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, sl_layout, 0, gi_writes);
         cmdbuf.pushConstants(sl_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
         cmdbuf.dispatch((Rt::SkyLayerWidth + 7) / 8, (Rt::SkyLayerHeight + 7) / 8, 1);
@@ -8121,7 +8322,8 @@ void RayTracing::RecordFillVis(const GiDescs& gi_descs, vk::DescriptorSet surfac
     };
     const vk::Pipeline fv_pipe = *fill_vis_pipeline;
     const vk::PipelineLayout fv_layout = *fill_vis_pipeline_layout;
-    scheduler.Record([gi_descs, surface_set, vis_info, push, fv_pipe, fv_layout,
+    const vk::DescriptorSet tlas_desc = tlas_set;
+    scheduler.Record([gi_descs, surface_set, tlas_desc, vis_info, push, fv_pipe, fv_layout,
                       count](vk::CommandBuffer cmdbuf) {
         const auto base_writes = gi_descs.BuildWrites();
         std::array<vk::WriteDescriptorSet, MaxWrites> writes{};
@@ -8133,7 +8335,8 @@ void RayTracing::RecordFillVis(const GiDescs& gi_descs, vk::DescriptorSet surfac
             .pBufferInfo = &vis_info,
         };
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, fv_pipe);
-        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, fv_layout, 1, surface_set, {});
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, fv_layout, 1,
+                                  std::array{surface_set, tlas_desc}, {});
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, fv_layout, 0, writes);
         cmdbuf.pushConstants(fv_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
         cmdbuf.dispatch(count, 1, 1);
@@ -8517,10 +8720,11 @@ void RayTracing::RecordAo(const SceneInputs& inputs) {
     const TimeStamp t_begin = PrepareTimeBegin(6u);
     const TimeStamp t_end = PrepareTimeEnd(6u);
     const CrumbStamp crumb = NextCrumb();
+    const vk::DescriptorSet tlas_desc = tlas_set;
     scheduler.Record([to_general, depth_info, mask_info, normal_info, history_in_info,
                       history_out_info, params_info, stats_info, surfaces_info, uv_pool_info,
-                      surface_set, ao_pipe, ao_layout_h, trace_gx, trace_gy, do_resolve, res_gx,
-                      res_gy, t_begin, t_end, crumb](vk::CommandBuffer cmdbuf) {
+                      surface_set, tlas_desc, ao_pipe, ao_layout_h, trace_gx, trace_gy, do_resolve,
+                      res_gx, res_gy, t_begin, t_end, crumb](vk::CommandBuffer cmdbuf) {
         using Type = vk::DescriptorType;
         const auto write = [](u32 binding, Type type, const vk::DescriptorImageInfo* img,
                               const vk::DescriptorBufferInfo* buf) {
@@ -8545,7 +8749,8 @@ void RayTracing::RecordAo(const SceneInputs& inputs) {
             write(13, Type::eStorageBuffer, nullptr, &uv_pool_info),
         }};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, ao_pipe);
-        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, ao_layout_h, 1, surface_set, {});
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, ao_layout_h, 1,
+                                  std::array{surface_set, tlas_desc}, {});
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, ao_layout_h, 0, writes);
         const u32 trace_pass = 0, resolve_pass = 1;
         cmdbuf.pushConstants(ao_layout_h, vk::ShaderStageFlagBits::eCompute, 0, sizeof(trace_pass),
@@ -9428,13 +9633,14 @@ void RayTracing::RecordDirect(const SceneInputs& inputs) {
                        DirectWorldSetWord, DirectParamsSlotBytes, true);
     }
 
+    const vk::DescriptorSet tlas_desc = tlas_set;
     scheduler.Record([t_begin, t_end, depth_info, diffuse_info, specular_info, normal_info, g3_info,
                       g1_info, mask_info, params_info, lights_info, sets_info, surfaces_info,
                       uv_pool_info, pick_info, water_keep_info, hist_in_info, hist_out_info,
                       object_info, sets_valid, do_readback, readback_dst, readback_region,
-                      groups_x, groups_y, surface_set, rt_stages, use_restir, prev_info, temp_info,
-                      next_info, remap_info, pipe_a, layout_a, pipe_b, layout_b, crumb_a, crumb_b,
-                      host_barrier](vk::CommandBuffer cmdbuf) {
+                      groups_x, groups_y, surface_set, tlas_desc, rt_stages, use_restir, prev_info,
+                      temp_info, next_info, remap_info, pipe_a, layout_a, pipe_b, layout_b, crumb_a,
+                      crumb_b, host_barrier](vk::CommandBuffer cmdbuf) {
         using Type = vk::DescriptorType;
         const auto write = [](u32 binding, Type type, const vk::DescriptorImageInfo* img,
                               const vk::DescriptorBufferInfo* buf) {
@@ -9490,8 +9696,8 @@ void RayTracing::RecordDirect(const SceneInputs& inputs) {
             Barrier(cmdbuf, Stage::eComputeShader, Access::eShaderRead | Access::eShaderWrite,
                     Stage::eComputeShader, Access::eShaderRead | Access::eShaderWrite);
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe_a);
-            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout_a, 1, surface_set,
-                                      {});
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout_a, 1,
+                                      std::array{surface_set, tlas_desc}, {});
             cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout_a, 0,
                                         restir_writes);
             EmitCrumbBegin(cmdbuf, crumb_a, Rt::Crumb::RestirTemporal);
@@ -9502,8 +9708,8 @@ void RayTracing::RecordDirect(const SceneInputs& inputs) {
             restir_writes[9] = write(9, Type::eStorageBuffer, nullptr, &temp_info);
             restir_writes[10] = write(10, Type::eStorageBuffer, nullptr, &next_info);
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe_b);
-            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout_b, 1, surface_set,
-                                      {});
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout_b, 1,
+                                      std::array{surface_set, tlas_desc}, {});
             cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout_b, 0,
                                         restir_writes);
             EmitCrumbBegin(cmdbuf, crumb_b, Rt::Crumb::RestirSpatial);
@@ -9511,8 +9717,8 @@ void RayTracing::RecordDirect(const SceneInputs& inputs) {
             EmitCrumbEnd(cmdbuf, crumb_b, Rt::Crumb::RestirSpatial);
         } else {
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe_a);
-            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout_a, 1, surface_set,
-                                      {});
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout_a, 1,
+                                      std::array{surface_set, tlas_desc}, {});
             cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout_a, 0, writes);
             EmitCrumbBegin(cmdbuf, crumb_a, Rt::Crumb::Direct);
             cmdbuf.dispatch(groups_x, groups_y, 1);
@@ -9968,13 +10174,15 @@ void RayTracing::RecordReflect(const SceneInputs& inputs) {
     const u32 ref_gx = (depth.width + 7) / 8;
     const u32 ref_gy = (depth.height + 7) / 8;
     const CrumbStamp crumb = NextCrumb();
+    const vk::DescriptorSet tlas_desc = tlas_set;
     scheduler.Record([depth_info, normal_info, history_info, history_z_info, raw_info, params_info,
                       material_info, accum_info, surfaces_info, uv_pool_info, g3_info, g1_info,
                       albedo_info, lights_info, sets_info, aux_albedo_info, aux_spec_info,
                       aux_normal_info, aux_hit_info, specular_info, irr_info, pre_irr_info,
                       pre_spec_info, spec_hit_info, emissive_info, glass_irr_info, glass_keep_info,
-                      fog_table_info, dome_info, glass_push, surface_set, ref_pipe, ref_layout,
-                      ref_gx, ref_gy, rt_stages, crumb, t_end](vk::CommandBuffer cmdbuf) {
+                      fog_table_info, dome_info, glass_push, surface_set, tlas_desc, ref_pipe,
+                      ref_layout, ref_gx, ref_gy, rt_stages, crumb,
+                      t_end](vk::CommandBuffer cmdbuf) {
         using Type = vk::DescriptorType;
         const auto write = [](u32 binding, Type type, const vk::DescriptorImageInfo* img,
                               const vk::DescriptorBufferInfo* buf) {
@@ -10019,7 +10227,8 @@ void RayTracing::RecordReflect(const SceneInputs& inputs) {
             write(31, Type::eCombinedImageSampler, &dome_info, nullptr),
         }};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, ref_pipe);
-        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, ref_layout, 1, surface_set, {});
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, ref_layout, 1,
+                                  std::array{surface_set, tlas_desc}, {});
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, ref_layout, 0, writes);
         cmdbuf.pushConstants(ref_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(glass_push),
                              &glass_push);
@@ -10615,14 +10824,15 @@ void RayTracing::RecordFog(const SceneInputs& inputs) {
     const vk::PipelineLayout apply_layout = *fog_apply_pipeline_layout;
     const u32 color_w = color.width;
     const u32 color_h = color.height;
+    const vk::DescriptorSet tlas_desc = tlas_set;
 
     scheduler.Record([qpool, fog_qbegin, run_world_set, ws_pipe, ws_layout, ws_push, rt_stages,
                       barriers, depth_info, g3_info, scene_info, depth_cur_info, depth_prev_info,
                       vol_next_info, vol_prev_sampled, vol_accum_info, vol_accum_sampled,
                       params_info, world_out_info, sets_info, table_info, lights_info,
                       material_info, fog_pick_info, depth_pipe, depth_layout, inject_pipe,
-                      inject_layout, int_pipe, int_layout, apply_pipe, apply_layout, color_w,
-                      color_h](vk::CommandBuffer cmdbuf) {
+                      inject_layout, tlas_desc, int_pipe, int_layout, apply_pipe, apply_layout,
+                      color_w, color_h](vk::CommandBuffer cmdbuf) {
         if (qpool) {
             cmdbuf.writeTimestamp2(Stage::eAllCommands, qpool, fog_qbegin);
         }
@@ -10687,6 +10897,7 @@ void RayTracing::RecordFog(const SceneInputs& inputs) {
             write(13, Type::eStorageBuffer, nullptr, &fog_pick_info),
         }};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, inject_pipe);
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, inject_layout, 1, tlas_desc, {});
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, inject_layout, 0,
                                     inject_writes);
         cmdbuf.dispatch((FogFroxelW + 7) / 8, (FogFroxelH + 7) / 8, FogFroxelD);
@@ -11196,12 +11407,13 @@ bool RayTracing::RecordGi(const SceneInputs& inputs) {
         const vk::Pipeline gi_pipe = *gi_pipeline;
         const vk::PipelineLayout gi_layout_h = *gi_pipeline_layout;
         const CrumbStamp crumb_gi = NextCrumb();
-        scheduler.Record([gi_descs, surface_set, gi_pipe, gi_layout_h, groups_x, groups_y,
-                          crumb_gi](vk::CommandBuffer cmdbuf) {
+        const vk::DescriptorSet tlas_desc = tlas_set;
+        scheduler.Record([gi_descs, surface_set, tlas_desc, gi_pipe, gi_layout_h, groups_x,
+                          groups_y, crumb_gi](vk::CommandBuffer cmdbuf) {
             const auto gi_writes = gi_descs.BuildWrites();
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, gi_pipe);
-            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, gi_layout_h, 1, surface_set,
-                                      {});
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, gi_layout_h, 1,
+                                      std::array{surface_set, tlas_desc}, {});
             cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, gi_layout_h, 0, gi_writes);
             EmitCrumbBegin(cmdbuf, crumb_gi, Rt::Crumb::Gi);
             cmdbuf.dispatch(groups_x, groups_y, 1);
@@ -11364,8 +11576,9 @@ void RayTracing::RecordRestirGi(const SceneInputs& inputs, const Bound& depth, u
     const vk::StridedDeviceAddressRegionKHR sbt_hit{sbt_base + gi_sbt.hit, gi_sbt.stride,
                                                     gi_sbt.stride};
     const CrumbStamp crumb_init = NextCrumb();
-    scheduler.Record([to_general, gi_descs, set_infos, init, surface_set, use_rt_init, init_pipe,
-                      init_layout, rt_launch, sbt_raygen, sbt_miss, sbt_hit,
+    const vk::DescriptorSet tlas_desc = tlas_set;
+    scheduler.Record([to_general, gi_descs, set_infos, init, surface_set, tlas_desc, use_rt_init,
+                      init_pipe, init_layout, rt_launch, sbt_raygen, sbt_miss, sbt_hit,
                       crumb_init](vk::CommandBuffer cmdbuf) {
         using Type = vk::DescriptorType;
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(to_general.size()),
@@ -11394,7 +11607,8 @@ void RayTracing::RecordRestirGi(const SceneInputs& inputs, const Bound& depth, u
                     Access::eShaderRead | Access::eShaderWrite |
                         Access::eAccelerationStructureReadKHR);
             cmdbuf.bindPipeline(rt_bind, init_pipe);
-            cmdbuf.bindDescriptorSets(rt_bind, init_layout, 1, surface_set, {});
+            cmdbuf.bindDescriptorSets(rt_bind, init_layout, 1,
+                                      std::array{surface_set, tlas_desc}, {});
             cmdbuf.pushDescriptorSetKHR(rt_bind, init_layout, 0, init_writes);
             EmitCrumbBegin(cmdbuf, crumb_init, Rt::Crumb::RestirGiInit);
             cmdbuf.traceRaysKHR(sbt_raygen, sbt_miss, sbt_hit, {}, rt_launch[0], rt_launch[1], 1);
@@ -11403,8 +11617,8 @@ void RayTracing::RecordRestirGi(const SceneInputs& inputs, const Bound& depth, u
                     Stage::eComputeShader, Access::eShaderRead | Access::eShaderWrite);
         } else {
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, init_pipe);
-            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, init_layout, 1, surface_set,
-                                      {});
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, init_layout, 1,
+                                      std::array{surface_set, tlas_desc}, {});
             cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, init_layout, 0,
                                         init_writes);
             EmitCrumbBegin(cmdbuf, crumb_init, Rt::Crumb::RestirGiInit);
@@ -11466,7 +11680,7 @@ void RayTracing::RecordRestirGi(const SceneInputs& inputs, const Bound& depth, u
     const vk::PipelineLayout res_layout = *restir_gi_resolve_pipeline_layout;
     const CrumbStamp crumb_resolve = NextCrumb();
     scheduler.Record([passes = std::move(passes), gi_descs, set_infos, init, final_set, depth_info,
-                      normal_info, surface_set, res_pipe, res_layout, groups_x, groups_y,
+                      normal_info, surface_set, tlas_desc, res_pipe, res_layout, groups_x, groups_y,
                       crumb_resolve](vk::CommandBuffer cmdbuf) {
         using Type = vk::DescriptorType;
         const auto write = [](u32 binding, Type type, const vk::DescriptorImageInfo* img,
@@ -11498,8 +11712,8 @@ void RayTracing::RecordRestirGi(const SceneInputs& inputs, const Bound& depth, u
                 write(16, Type::eStorageBuffer, nullptr, &gi_descs.uv_pool_info),
             }};
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, p.pipeline);
-            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, p.layout, 1, surface_set,
-                                      {});
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, p.layout, 1,
+                                      std::array{surface_set, tlas_desc}, {});
             cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, p.layout, 0, writes);
             EmitCrumbBegin(cmdbuf, p.crumb, Rt::Crumb::RestirGiPass);
             cmdbuf.dispatch(groups_x, groups_y, 1);
@@ -11515,7 +11729,8 @@ void RayTracing::RecordRestirGi(const SceneInputs& inputs, const Bound& depth, u
                 write(22 + i, Type::eSampledImage, &set_infos[final_set][i], nullptr);
         }
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, res_pipe);
-        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, res_layout, 1, surface_set, {});
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, res_layout, 1,
+                                  std::array{surface_set, tlas_desc}, {});
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, res_layout, 0, resolve_writes);
         EmitCrumbBegin(cmdbuf, crumb_resolve, Rt::Crumb::RestirGiResolve);
         cmdbuf.dispatch(groups_x, groups_y, 1);
@@ -11673,8 +11888,9 @@ void RayTracing::RecordShadows(const SceneInputs& inputs) {
     const TimeStamp t_begin = PrepareTimeBegin(5);
     const TimeStamp t_end = PrepareTimeEnd(5);
     const CrumbStamp crumb = NextCrumb();
+    const vk::DescriptorSet tlas_desc = tlas_set;
     scheduler.Record([t_begin, t_end, depth_info, scene_info, albedo_info, normal_info, spec_info,
-                      params_info, sh_pipe, sh_layout, sh_gx, sh_gy,
+                      params_info, sh_pipe, sh_layout, tlas_desc, sh_gx, sh_gy,
                       crumb](vk::CommandBuffer cmdbuf) {
         using Type = vk::DescriptorType;
         const auto write = [](u32 binding, Type type, const vk::DescriptorImageInfo* img,
@@ -11695,6 +11911,7 @@ void RayTracing::RecordShadows(const SceneInputs& inputs) {
             write(5, Type::eSampledImage, &spec_info, nullptr),
         }};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, sh_pipe);
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, sh_layout, 1, tlas_desc, {});
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, sh_layout, 0, writes);
         EmitCrumbBegin(cmdbuf, crumb, Rt::Crumb::Shadow);
         cmdbuf.dispatch(sh_gx, sh_gy, 1);
@@ -11768,7 +11985,8 @@ void RayTracing::RecordDebug(const SceneInputs& inputs) {
     const u32 dbg_gx = (color.width + 7) / 8;
     const u32 dbg_gy = (color.height + 7) / 8;
     const CrumbStamp crumb = NextCrumb();
-    scheduler.Record([color_info, debug_push, dbg_pipe, dbg_layout, dbg_gx, dbg_gy,
+    const vk::DescriptorSet tlas_desc = tlas_set;
+    scheduler.Record([color_info, debug_push, dbg_pipe, dbg_layout, tlas_desc, dbg_gx, dbg_gy,
                       crumb](vk::CommandBuffer cmdbuf) {
         const std::array<vk::WriteDescriptorSet, 1> debug_writes = {{
             {.dstBinding = 0,
@@ -11777,6 +11995,7 @@ void RayTracing::RecordDebug(const SceneInputs& inputs) {
              .pImageInfo = &color_info},
         }};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, dbg_pipe);
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, dbg_layout, 1, tlas_desc, {});
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, dbg_layout, 0, debug_writes);
         cmdbuf.pushConstants(dbg_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(debug_push),
                              &debug_push);

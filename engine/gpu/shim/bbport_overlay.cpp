@@ -1615,15 +1615,22 @@ void PathTracingSection() {
     if (!rt_ready) {
         if (WholeSection() && Shown("Path Tracing", "Трассировка пути")) {
             ImGui::PushTextWrapPos();
-            ImGui::TextColored(
-                ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s",
-                s.startup_pt_enabled
-                    ? BbSettings::MenuText(
-                          "Inactive: requires a ray-tracing GPU and Object motion vectors enabled.",
-                          "Неактивно: требуется GPU с поддержкой RT и включённые векторы движения объектов.")
-                    : BbSettings::MenuText(
-                          "Path tracing was off at launch. Enable it above and restart to initialize RT.",
-                          "Трассировка была выключена при запуске. Включите выше и перезапустите игру."));
+            const bool has_reason = s.pt_fail_reason_ready.load(std::memory_order_acquire) &&
+                                    s.pt_fail_reason[0] != '\0';
+            if (s.startup_pt_enabled && has_reason) {
+                ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Inactive: %s",
+                                   s.pt_fail_reason);
+            } else {
+                ImGui::TextColored(
+                    ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s",
+                    s.startup_pt_enabled
+                        ? BbSettings::MenuText(
+                              "Inactive: requires a ray-tracing GPU and Object motion vectors enabled.",
+                              "Неактивно: требуется GPU с поддержкой RT и включённые векторы движения объектов.")
+                        : BbSettings::MenuText(
+                              "Path tracing was off at launch. Enable it above and restart to initialize RT.",
+                              "Трассировка была выключена при запуске. Включите выше и перезапустите игру."));
+            }
             ImGui::PopTextWrapPos();
         }
     }

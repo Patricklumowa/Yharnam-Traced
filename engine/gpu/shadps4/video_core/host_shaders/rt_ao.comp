@@ -76,6 +76,7 @@ layout(binding = 13, std430) readonly buffer UvPool {
 
 const uint MaxSurfaceTextures = 1024u;
 layout(set = 1, binding = 0) uniform sampler2D surface_textures[MaxSurfaceTextures];
+layout(set = 2, binding = 0) uniform accelerationStructureEXT rt_tlas;
 
 const uint SurfaceAlphaTest = 1u;
 const uint SurfaceHasUv = 2u;
@@ -214,7 +215,7 @@ bool AlphaTestPasses(uint instance, uint primitive, vec2 barycentrics) {
 float Occlusion(vec3 origin, vec3 dir, float t_max) {
     rayQueryEXT q;
     const bool falloff = (uint(radius_bias_tmin.w) & 1u) != 0u;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_rays_flags.xy),
+    rayQueryInitializeEXT(q, rt_tlas,
                           falloff ? gl_RayFlagsNoneEXT : gl_RayFlagsTerminateOnFirstHitEXT, 0x01u,
                           TlasPoint(tlas_rays_flags.xy, origin), TMin(), TlasDir(tlas_rays_flags.xy, dir), t_max);
     while (rayQueryProceedEXT(q)) {

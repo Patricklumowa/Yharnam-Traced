@@ -161,10 +161,20 @@ bool FastNotSky(ivec2 pixel) {
     return z < 60.0;
 }
 
-shared vec3 s_sd[256];
-shared vec3 s_dd[256];
-shared vec3 s_ss[256];
+shared vec3 s_red[256];
 shared uint s_n[256];
+
+vec3 ReduceVec3(uint t, vec3 v) {
+    s_red[t] = v;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (t < stride) {
+            s_red[t] += s_red[t + stride];
+        }
+        barrier();
+    }
+    return s_red[0];
+}
 // Screen sky per probe cell, fixed point (CellScale per unit), so the visible sky is learned
 // exactly, clouds included; cells off screen take dome x gain.
 const float CellScale = 1024.0;
@@ -234,16 +244,13 @@ void FitAndFill() {
             ++n;
         }
     }
-    s_sd[t] = sd;
-    s_dd[t] = dd;
-    s_ss[t] = ss;
+    const vec3 tot_sd = ReduceVec3(t, sd);
+    const vec3 tot_dd = ReduceVec3(t, dd);
+    const vec3 tot_ss = ReduceVec3(t, ss);
     s_n[t] = n;
     barrier();
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
         if (t < stride) {
-            s_sd[t] += s_sd[t + stride];
-            s_dd[t] += s_dd[t + stride];
-            s_ss[t] += s_ss[t + stride];
             s_n[t] += s_n[t + stride];
         }
         barrier();
@@ -253,8 +260,8 @@ void FitAndFill() {
         const bool have = stored.w > 0.0 && Finite(stored.rgb);
         vec3 gain = have ? stored.rgb : vec3(0.0);
         bool ok = have;
-        if (s_n[0] >= MinSamples && all(greaterThan(s_dd[0], vec3(1e-8)))) {
-            vec3 fit = clamp(s_sd[0] / s_dd[0], vec3(0.0), vec3(20.0));
+        if (s_n[0] >= MinSamples && all(greaterThan(tot_dd, vec3(1e-8)))) {
+            vec3 fit = clamp(tot_sd / tot_dd, vec3(0.0), vec3(20.0));
             const float mid = max(min(fit.r, fit.g), min(max(fit.r, fit.g), fit.b));
             if (mid > 1e-4) {
                 fit = clamp(fit, vec3(mid * 0.35), vec3(mid * 2.2));
@@ -265,8 +272,8 @@ void FitAndFill() {
                 if (GainSlot() < material.length()) {
                     // w: whole part counts frames of history, fraction is the fit residual
                     // (0 = exact, near 1 = no correlation), for the debug readout.
-                    const vec3 r2 = max(vec3(1.0) - s_sd[0] * s_sd[0] /
-                                                        max(s_dd[0] * s_ss[0], vec3(1e-12)),
+                    const vec3 r2 = max(vec3(1.0) - tot_sd * tot_sd /
+                                                        max(tot_dd * tot_ss, vec3(1e-12)),
                                         vec3(0.0));
                     const float residual = clamp(sqrt(dot(r2, vec3(1.0 / 3.0))), 0.0, 0.999);
                     material[GainSlot()] =
@@ -324,18 +331,17 @@ void FitAndFill() {
         }
     }
     barrier();
-    s_ss[t] = up_sum;
+    const vec3 tot_up = ReduceVec3(t, up_sum);
     s_n[t] = up_n;
     barrier();
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
         if (t < stride) {
-            s_ss[t] += s_ss[t + stride];
             s_n[t] += s_n[t + stride];
         }
         barrier();
     }
     if (t == 0u && s_n[0] > 0u && SkySlot() < material.length()) {
-        const vec3 mean = s_ss[0] / float(s_n[0]);
+        const vec3 mean = tot_up / float(s_n[0]);
         const vec4 stored = material[SkySlot()];
         const bool have = stored.w > 0.0 && Finite(stored.rgb);
         material[SkySlot()] = vec4(have ? mix(stored.rgb, mean, Blend) : mean,

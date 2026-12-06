@@ -206,6 +206,8 @@ struct Values {
     std::atomic<bool> pt_supported{false};
     std::atomic<bool> pt_dlss_rr_supported{false};
     std::atomic<unsigned> pt_generation{0};
+    std::atomic<bool> pt_fail_reason_ready{false};
+    char pt_fail_reason[256]{};
 
     int startup_preset = NativeAA;
     float startup_render_scale = 1.3f;

@@ -30,6 +30,7 @@ mat3 TlasToView(uvec2 tlas, mat3 m) {
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(binding = 0, rgba16f) uniform image2D color_img;
+layout(set = 1, binding = 0) uniform accelerationStructureEXT rt_tlas;
 
 layout(push_constant) uniform Constants {
     uvec2 tlas_address;
@@ -51,7 +52,7 @@ vec3 Direction(vec2 pixel) {
 
 float Trace(vec3 origin, vec3 dir, float t_max) {
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_address), gl_RayFlagsOpaqueEXT, 0x01u,
+    rayQueryInitializeEXT(q, rt_tlas, gl_RayFlagsOpaqueEXT, 0x01u,
                           TlasPoint(tlas_address, origin), 0.0, TlasDir(tlas_address, dir), t_max);
     while (rayQueryProceedEXT(q)) {
     }

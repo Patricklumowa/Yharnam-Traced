@@ -35,6 +35,7 @@ layout(binding = 1, rgba16f) uniform image2D scene_img;
 layout(binding = 2) uniform texture2D albedo_tex;
 layout(binding = 3) uniform texture2D normal_tex;
 layout(binding = 5) uniform texture2D spec_tex;
+layout(set = 1, binding = 0) uniform accelerationStructureEXT rt_tlas;
 
 struct ShadowLight {
     vec4 pos_inv_r2;
@@ -136,7 +137,7 @@ vec3 SurfaceNormal(ivec2 pixel, vec3 p) {
 
 bool Blocked(vec3 origin, vec3 dir, float t_max) {
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_count_flags.xy),
+    rayQueryInitializeEXT(q, rt_tlas,
                           gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x05u, TlasPoint(tlas_count_flags.xy, origin),
                           TMin(), TlasDir(tlas_count_flags.xy, dir), t_max);
     while (rayQueryProceedEXT(q)) {

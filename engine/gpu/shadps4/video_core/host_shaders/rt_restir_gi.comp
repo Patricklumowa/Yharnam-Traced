@@ -77,6 +77,7 @@ layout(binding = 16, std430) readonly buffer UvPool {
 };
 const uint MaxSurfaceTextures = 1024u;
 layout(set = 1, binding = 0) uniform sampler2D surface_textures[MaxSurfaceTextures];
+layout(set = 2, binding = 0) uniform accelerationStructureEXT rt_tlas;
 const uint SurfaceAlphaTest = 1u;
 const uint SurfaceUsable = 6u;
 const uint TriangleWords = 8u;
@@ -337,7 +338,7 @@ const float PortalWall = 1.5;
 
 bool BlockedSpan(vec3 origin, vec3 dir, float t_min, float t_max) {
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_frame_flags.xy),
+    rayQueryInitializeEXT(q, rt_tlas,
                           gl_RayFlagsTerminateOnFirstHitEXT, MaskSolid, TlasPoint(tlas_frame_flags.xy, origin), t_min, TlasDir(tlas_frame_flags.xy, dir), t_max);
     const uint n_surf = surfaces.length();
     while (rayQueryProceedEXT(q)) {
@@ -372,7 +373,7 @@ bool Blocked(vec3 origin, vec3 dir, float t_max) {
         return true;
     }
     rayQueryEXT p;
-    rayQueryInitializeEXT(p, accelerationStructureEXT(tlas_frame_flags.xy), gl_RayFlagsOpaqueEXT,
+    rayQueryInitializeEXT(p, rt_tlas, gl_RayFlagsOpaqueEXT,
                           MaskPortal, TlasPoint(tlas_frame_flags.xy, origin), 0.0,
                           TlasDir(tlas_frame_flags.xy, dir), t_max);
     while (rayQueryProceedEXT(p)) {

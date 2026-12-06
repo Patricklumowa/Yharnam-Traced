@@ -237,6 +237,7 @@ layout(binding = 25) uniform texture2D res_recv_tex;
 layout(binding = 27) uniform texture2D emissive_tex;
 const uint MaxSurfaceTextures = 1024u;
 layout(set = 1, binding = 0) uniform sampler2D surface_textures[MaxSurfaceTextures];
+layout(set = 2, binding = 0) uniform accelerationStructureEXT rt_tlas;
 
 const uint SurfaceAlphaTest = 1u;
 const uint SurfaceHasUv = 2u;
@@ -754,7 +755,7 @@ float TraceSpan(vec3 origin, vec3 dir, float t_min, float t_max, uint mask, out 
 #endif
 #ifdef RT_GI_SER
     hitObjectNV hit;
-    hitObjectTraceRayNV(hit, accelerationStructureEXT(tlas_frame_flags.xy), gl_RayFlagsNoneEXT,
+    hitObjectTraceRayNV(hit, rt_tlas, gl_RayFlagsNoneEXT,
                         mask, 0, 1, 0, TlasPoint(tlas_frame_flags.xy, origin), t_min,
                         TlasDir(tlas_frame_flags.xy, dir), t_max, 0);
 #ifndef RT_GI_FAST
@@ -774,7 +775,7 @@ float TraceSpan(vec3 origin, vec3 dir, float t_min, float t_max, uint mask, out 
     rotation = TlasToView(tlas_frame_flags.xy, mat3(hitObjectGetObjectToWorldNV(hit)));
     return hitObjectGetRayTMaxNV(hit);
 #else
-    traceRayEXT(accelerationStructureEXT(tlas_frame_flags.xy), gl_RayFlagsNoneEXT, mask, 0, 1, 0,
+    traceRayEXT(rt_tlas, gl_RayFlagsNoneEXT, mask, 0, 1, 0,
                 TlasPoint(tlas_frame_flags.xy, origin), t_min, TlasDir(tlas_frame_flags.xy, dir), t_max, 0);
     rejected += gi_payload.rejected;
     if (gi_payload.t < 0.0) {
@@ -796,7 +797,7 @@ float TraceSpan(vec3 origin, vec3 dir, float t_min, float t_max, uint mask, out 
     barycentrics = vec2(0.0);
     rotation = mat3(1.0);
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_frame_flags.xy), gl_RayFlagsNoneEXT,
+    rayQueryInitializeEXT(q, rt_tlas, gl_RayFlagsNoneEXT,
                           mask, TlasPoint(tlas_frame_flags.xy, origin), t_min, TlasDir(tlas_frame_flags.xy, dir), t_max);
     const uint n_surf = surfaces.length();
     while (rayQueryProceedEXT(q)) {
@@ -865,7 +866,7 @@ float WaterSpan(vec3 origin, vec3 dir, float t_hit, uint hit_id) {
         return -1.0;
     }
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_frame_flags.xy), gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+    rayQueryInitializeEXT(q, rt_tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
                           MaskWater, TlasPoint(tlas_frame_flags.xy, origin), 0.0,
                           TlasDir(tlas_frame_flags.xy, dir), t_hit >= 0.0 ? t_hit : trace_cap);
     while (rayQueryProceedEXT(q)) {
@@ -879,7 +880,7 @@ float WaterSpan(vec3 origin, vec3 dir, float t_hit, uint hit_id) {
 // Transmittance over [t_min, t_max]; mask 0x03 leaves the portal panes out.
 float SegmentTransmittance(vec3 origin, vec3 dir, float t_min, float t_max) {
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_frame_flags.xy),
+    rayQueryInitializeEXT(q, rt_tlas,
                           gl_RayFlagsTerminateOnFirstHitEXT, 0x03u, TlasPoint(tlas_frame_flags.xy, origin), t_min, TlasDir(tlas_frame_flags.xy, dir), t_max);
     float t = 1.0;
     const uint n_surf = surfaces.length();
@@ -920,7 +921,7 @@ float Transmittance(vec3 origin, vec3 dir, float t_max) {
         return t;
     }
     rayQueryEXT p;
-    rayQueryInitializeEXT(p, accelerationStructureEXT(tlas_frame_flags.xy), gl_RayFlagsOpaqueEXT,
+    rayQueryInitializeEXT(p, rt_tlas, gl_RayFlagsOpaqueEXT,
                           MaskPortal, TlasPoint(tlas_frame_flags.xy, origin), 0.0,
                           TlasDir(tlas_frame_flags.xy, dir), t_max);
     while (rayQueryProceedEXT(p)) {
@@ -1677,7 +1678,7 @@ vec3 FibonacciDir(uint i, uint n) {
 // shadow-only casters block it.
 float VisSkyTransmittance(vec3 origin, vec3 dir) {
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_frame_flags.xy),
+    rayQueryInitializeEXT(q, rt_tlas,
                           gl_RayFlagsTerminateOnFirstHitEXT, 0x0Eu, TlasPoint(tlas_frame_flags.xy, origin), 0.0, TlasDir(tlas_frame_flags.xy, dir),
                           1e6);
     float t = 1.0;
@@ -1717,7 +1718,7 @@ float VisBlendedHit(vec3 origin, vec3 dir, float t_max, out uint instance_id, ou
     barycentrics = vec2(0.0);
     rotation = mat3(1.0);
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_frame_flags.xy), gl_RayFlagsNoneEXT,
+    rayQueryInitializeEXT(q, rt_tlas, gl_RayFlagsNoneEXT,
                           0x02u, TlasPoint(tlas_frame_flags.xy, origin), 0.0, TlasDir(tlas_frame_flags.xy, dir), t_max);
     while (rayQueryProceedEXT(q)) {
         if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
@@ -1950,7 +1951,7 @@ vec4 LayerTrace(vec3 w) {
     }
     const vec3 dir = normalize(v);
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_frame_flags.xy), gl_RayFlagsNoOpaqueEXT,
+    rayQueryInitializeEXT(q, rt_tlas, gl_RayFlagsNoOpaqueEXT,
                           MaskSky, TlasPoint(tlas_frame_flags.xy, vec3(0.0)), 0.0,
                           TlasDir(tlas_frame_flags.xy, dir), 1e6);
     vec3 rgb = vec3(0.0);
@@ -1975,7 +1976,7 @@ float LayerHitT(vec3 w) {
     }
     const vec3 dir = normalize(v);
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_frame_flags.xy), gl_RayFlagsNoOpaqueEXT,
+    rayQueryInitializeEXT(q, rt_tlas, gl_RayFlagsNoOpaqueEXT,
                           MaskSky, TlasPoint(tlas_frame_flags.xy, vec3(0.0)), 0.0,
                           TlasDir(tlas_frame_flags.xy, dir), 1e6);
     float best = 0.0;
@@ -3014,7 +3015,7 @@ uint WaterFind(vec3 p, bool puddle_ok, out vec3 water_p, out vec3 water_n, out f
     // (kept from an earlier frame, or a second draw), and which copy wins the closest hit changes
     // with the view angle, so the puddles blinked between mirror and dry stone while moving.
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(tlas_frame_flags.xy), gl_RayFlagsNoOpaqueEXT,
+    rayQueryInitializeEXT(q, rt_tlas, gl_RayFlagsNoOpaqueEXT,
                           MaskSolid | MaskKept, TlasPoint(tlas_frame_flags.xy, vec3(0.0)),
                           max(dist - window, 0.0), TlasDir(tlas_frame_flags.xy, dir), dist + window);
     float t_any = 1e30;
