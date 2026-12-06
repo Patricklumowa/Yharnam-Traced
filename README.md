@@ -75,6 +75,7 @@ Measured on **Yharnam Traced** at **1920×1080** (`960×540` internal render, DL
 - **Depth-Culled 3D Froxel Volumetric Fog:** Replaced 2D screen-space fog marching with true depth-culled 3D froxel volumetric lighting and godray shafts (`0.19–0.28 ms`).
 - **Redundant Stock Pass Skipping:** Skips **49,000–65,500** stock shadow-map draws per run (eliminating the `4096×4096` raster shadow pass) and skips full texture/buffer binding on 135–310 skipped deferred light draws per frame.
 - **Persistent VRAM Refit Cache & Async `rt_probe`:** Keeps updatable BLAS indices in a 16 MiB device-local VRAM buffer (eliminating **4 MB/frame** of PCIe write-combined CPU copies) and overlaps `rt_probe` with final BLAS builds.
+- **Cross-Vendor Hardware RT Compatibility (NVIDIA RTX & AMD RDNA 2/3/4):** Binds the KHR TLAS via standard `VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR` descriptors across all ray-query and ray-tracing shaders (avoiding `OpConvertUToAccelerationStructureKHR` compiler rejections on AMD Windows Adrenalin RDNA 2 drivers), keeps all RT compute workgroup shared memory within AMD's `32 KiB` LDS limit (`rt_sky.comp`: `24.8 KiB`), and compiles RT compute pipelines in parallel across up to 8 CPU threads for faster cold startup.
 - **Rock-Steady Lighting, Light Studio & Free Camera:** Zero lantern/torch sway jitter (`pt_flame_sway=0.000`), no phantom teleporting lamps, soft contact-hardening point shadows, plus an in-game **Light Studio** and live **Free Camera**.
 
 ---
@@ -97,7 +98,7 @@ Both **NVIDIA DLSS Frame Generation (Streamline)** and **AMD FSR 3.1 Frame Gener
 - **Zero Uncached PCIe BAR Reads & Flat RT Tables:** Replaced hash maps in `BlasCache`, `TextureTable`, and `SurfaceHolds` with flat generation-stamped tables, cached BLAS/OMM scratch sizes (eliminating 40–80 driver queries/frame), assembled `SurfaceRecord` in L1/L2 cache for one sequential `memcpy`, and gated non-RT draws early via `WantsDraw()`.
 - **HLE Streaming & Copy Batching:** Streams CPU-modified HLE copy sources up to 256 KiB directly through the ring buffer (**-51% to -78%** `VirtualProtect`/frame, **-60%** write faults/sec) and merges non-adjacent `(src, dst)` copy batches (**-20% to -62%** HLE copy GPU time).
 - **Lock-Free HLE Semaphores:** Packed 64-bit atomic semaphore slot table + cache-line alignment + adaptive spin (`BB_SEMA_SPIN=256`) cuts main-thread Windows kernel CPU by **-52.6%** and FMOD mixer kernel overhead by **-89.3%**.
-- **PGO + ThinLTO + AVX2 (`x86-64-v3`):** Multi-scene LLVM Profile-Guided Optimization layers additional CPU and frame-pacing gains across both raster and path-traced workloads.
+- **PGO + ThinLTO (`x86-64-v2` Release Default):** Multi-scene LLVM Profile-Guided Optimization layers additional CPU and frame-pacing gains across both raster and path-traced workloads while staying compatible with every CPU that meets Bloodborne's native PS4 x86-64 ISA requirements (**Intel Haswell 4th-gen Core / Xeon v3+ or AMD Ryzen** with `AVX`, `BMI1`, `MOVBE`, `LZCNT`, `POPCNT`, `SSE4.2`), backed by an upfront CPU ISA check in `bb-start.exe`. *(Source builds can opt into `BB_MARCH=x86-64-v3` for AVX2/FMA/BMI2.)*
 
 ---
 
@@ -130,15 +131,15 @@ pacman -S --needed mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld \
   mingw-w64-clang-x86_64-zlib mingw-w64-clang-x86_64-expat
 
 cd engine
-BB_MARCH=x86-64-v3 BB_OPT=-O3 bash build.sh
+BB_MARCH=x86-64-v2 BB_OPT=-O3 bash build.sh
 ```
-*(Optional PGO: run `BB_PGO=generate bash build.sh`, play briefly to generate `engine/pgo/*.profraw`, then rebuild with `BB_PGO=use BB_MARCH=x86-64-v3 BB_OPT=-O3 bash build.sh`.)*
+*(Optional PGO: run `BB_PGO=generate bash build.sh`, play briefly to generate `engine/pgo/*.profraw`, then rebuild with `BB_PGO=use BB_MARCH=x86-64-v2 BB_OPT=-O3 bash build.sh`. For AVX2/FMA/BMI2 CPUs only, `BB_MARCH=x86-64-v3` is also supported.)*
 
 **Linux:**
 Requires `clang`/`gcc`, `cmake`, `ninja`, `pkg-config`, Vulkan headers/loader, `SDL3`, and `zlib` (or `nix-shell engine/shell.nix`):
 ```bash
 cd engine
-BB_MARCH=x86-64-v3 BB_OPT=-O3 bash build.sh
+BB_MARCH=x86-64-v2 BB_OPT=-O3 bash build.sh
 ```
 
 ### 2. Launcher (`launcher/windows/`)
